@@ -37,7 +37,8 @@ Panel {
 
   // ---- speed curve for the resident model ---------------------------------
   // One line per model, exported by omabench sweep to
-  // ~/.config/llama-server/curves/<slug>.txt:  name|stamp|knee|lane rate cum …
+  // ~/.config/llama-server/curves/<slug>.txt:
+  //   name|stamp|knee|"n_sweep n_obs"|"lane rate cum"[ | …]
   // Measured valid points only. The file is named by the model, so this reads
   // the resident model's curve and nothing else; a model nobody has swept
   // simply has no file, and the slot shows a hint line instead of a wrong curve.
@@ -59,7 +60,13 @@ Panel {
   function loadCurve() {
     // Same precedence BarWidget uses for the name it displays, so the chart
     // and the label under it can never describe two different models.
-    var n = s.modelName !== "" ? s.modelName : s.currentModel
+    // Mirror omabench.shape(), which falls back to os.path.basename of the
+    // model path. s.currentModel carries monitor.sh's `model=` value, which is
+    // a full PATH when a model was selected by path rather than by preset name;
+    // slugging the whole path produced a filename Python never writes, which
+    // reads as a permanent 'no curve' with nothing obviously wrong.
+    var n = s.modelName !== "" ? s.modelName
+                               : String(s.currentModel || "").split("/").pop()
     var slug = root.curveSlug(n)
     if (slug === "") {
       root.speedCurve = ({present: false, name: "", knee: 0,
@@ -67,7 +74,13 @@ Panel {
       return
     }
     curveSlugNow = slug
-    if (!curveProc.running) curveProc.running = true
+    if (!curveProc.running) {
+      // Record which file this tail is for. slugArg is a binding, so it tracks
+      // curveSlugNow and would always compare equal; only a value captured at
+      // start can tell a stale result apart from a current one.
+      curveProc.startedSlug = slug
+      curveProc.running = true
+    }
   }
 
   property bool curvePreviewWanted: false
@@ -484,7 +497,9 @@ Panel {
           triggerLabel: s.modelSwitching ? "Switching model…" : "Select model"
           placeholderText: "Type to filter…"
           onChanged: function(path) { if (s.switchModel) s.switchModel(path) }
-          // Emitted by the widget's own trigger hover (Ui/SearchableDropdown.qml:56),
+          // Emitted by the widget's own trigger hover (the HoverHandler inside
+          // `BorderSurface { id: trigger }`, Ui/SearchableDropdown.qml:123-127;
+          // the signal itself is declared at :56),
           // so it fires whether or not the popup ever opens. Sample on entry only:
           // the 2 s timer keeps it fresh while the pointer parks there.
           onHovered: function(on) {
@@ -507,12 +522,22 @@ Panel {
           x: 0
           y: modelDropdown.height + Style.space(2)
 
-          // Hover intent: hold the card open while the pointer is on it, so
-          // reading the drop-off does not require parking on 30px of row.
+          // Visible while the pointer is on the Model row, which is the house
+          // pattern: Ui/PanelToolTip.qml:6-11 documents binding `visible` to
+          // the hover state, and Ui/Button.qml:151 does exactly that. The card
+          // cannot hold itself open under the pointer — ToolTip exposes no
+          // hover state of its own (QQuickToolTip declares only delay, text and
+          // timeout, over a QQuickPopup that declares nothing hover-related in
+          // the installed QtQuick/Templates metadata), so the old
+          // `|| speedCurveTip.hovered` term was dead and the comment above it
+          // promised a behaviour this widget does not have. Holding it open
+          // would need a HoverHandler of our own on the chart; deliberately not
+          // added, because it cannot be checked without a live hover and a
+          // wrong guess fails silently.
           delay: 300
           timeout: 0
           padding: Style.spacing.controlPaddingX
-          visible: root.curvePreviewWanted || speedCurveTip.hovered
+          visible: root.curvePreviewWanted
 
           property int chartW: Style.space(230)
 
@@ -526,8 +551,19 @@ Panel {
 
           contentItem: Item {
             id: speedCurveChart
-            width: speedCurveTip.chartW
-            height: curveCaption.height + Style.space(4) + speedCurveChart.plotH
+            // A control derives its own implicit size from the content item's
+            // IMPLICIT size, and then assigns the content item's actual
+            // width/height to fit. Declaring width/height here therefore gave
+            // the popup nothing to size itself from (a bare Item's implicit
+            // size is 0, and the BorderSurface background has none either):
+            // the card collapsed to its padding, laneStep went negative and
+            // every dot piled onto the left edge. Every popup contentItem the
+            // shell ships is a Text/Column/ListView/TextInput, all of which
+            // carry real implicit metrics; `contentItem: Item` appears nowhere
+            // in /usr/share/omarchy/shell.
+            implicitWidth: speedCurveTip.chartW
+            implicitHeight: curveCaption.height + Style.space(4)
+                            + speedCurveChart.plotH
 
             // Fixed lane axis. Booted slot counts here are 4 (basalt) and 1-2
             // (llama.cpp); 12 leaves room for a future boot without the axis
@@ -631,7 +667,7 @@ Panel {
             }
           }
         }
-        // ---- note line -------------------------------------------------------        // ---- note line -------------------------------------------------------
+        // ---- note line -------------------------------------------------------
         // ONE slot, priority-ordered: dead server > cardmode's live WAIT >
         // control-op note > model switch > generic control op > cardmode's
         // last note. The old layout gave each of these its own conditional
@@ -1113,11 +1149,19 @@ Panel {
     // command is read when running flips to true, and root.curveSlugNow is
     // assigned immediately before that flip in loadCurve().
     property string slugArg: root.curveSlugNow
+    // Captured when the process is started, never rebound; see loadCurve().
+    property string startedSlug: ""
     command: ["sh", "-c", "tail -n 1 \"$HOME/.config/llama-server/curves/"
               + slugArg + ".txt\" 2>/dev/null || true"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        // A tail started for the previous resident model must not paint this
+        // model's slot. Bounded and self-healing: the 2s tick tails the correct
+        // file on the next cycle.
+        if (curveProc.startedSlug !== root.curveSlugNow) {
+          return
+        }
         var line = String(text || "").trim()
         if (line === "") {
           root.speedCurve = ({present: false, name: root.curveSlugNow,
