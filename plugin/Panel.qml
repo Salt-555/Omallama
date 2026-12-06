@@ -49,13 +49,16 @@ Panel {
     return String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "-")
            .replace(/^-+|-+$/g, "")
   }
-  // Value -> pixels from the plot's top edge, so a faster rate sits higher.
-  // v <= 0 (no data for that series) pins to the floor instead of the ceiling,
-  // which is the difference between a flat line and a false "it's on fire".
-  function curveY(v, plotH, peak) {
+  // Value -> the y of a MARK'S CENTRE between `top` and `bottom`, where `bottom`
+  // is the baseline, so a faster rate sits higher. It positions a marker's centre
+  // rather than a point in a box: centring a 12 px marker on a box-relative value
+  // puts the peak measurement half above the plot. Zero/no-data pins to `bottom`,
+  // never the top — a false "it's on fire" mark is the one misreading a speed
+  // chart cannot survive.
+  function curveMarkY(v, top, bottom, peak) {
     var p = (isFinite(peak) && peak > 0) ? peak : 1
-    if (!isFinite(v) || v <= 0) return plotH - 3
-    return plotH - Math.round(plotH * Math.min(v / p, 1.0))
+    if (!isFinite(v) || v <= 0) return bottom
+    return bottom - Math.round((bottom - top) * Math.min(v / p, 1.0))
   }
   function loadCurve() {
     // Same precedence omabench.shape() uses to name the curve FILE
@@ -614,14 +617,42 @@ Panel {
             implicitWidth: speedCurveTip.chartW
             implicitHeight: curveCaption.height + Style.space(4)
                             + speedCurveChart.plotH
+                            + speedCurveChart.axisRowH + speedCurveChart.legendRowH
 
-            // Fixed lane axis. Booted slot counts here are 4 (basalt) and 1-2
-            // (llama.cpp); 12 leaves room for a future boot without the axis
-            // moving under the reader. Points past the axis are dropped by the
-            // delegate's `ok`, never silently compressed into the plot.
-            readonly property int lanesMax: 12
-            readonly property int plotH: 40
-            readonly property real laneStep: (width - 8) / (lanesMax - 1)
+            // Lane-axis capacity is the number of slots this engine BOOTED with,
+            // published every poll (monitor.sh `slots_total` → BarWidget
+            // .slotsTotal → `s`). That is a constant for the life of the boot,
+            // which is what "derive spacing from a fixed capacity, never from the
+            // point count" actually needs. The previous value here was a guessed
+            // 12, and a 4-slot boot's points then occupied a third of the plot
+            // with the rest blank — which reads as an empty chart rather than a
+            // sparse one. Points past the capacity are dropped by the delegate's
+            // `ok`, never compressed into the plot.
+            readonly property int bootedSlots: {
+              var n = parseInt(s.slotsTotal, 10)
+              isFinite(n) && n >= 1 ? Math.min(12, n) : 4
+            }
+            readonly property int lanesMax: Math.max(2, bootedSlots)
+            readonly property int plotH: 44
+            // Pixels of clearance between the plot's top edge and the highest a
+            // mark's CENTRE may go, so the peak measurement's dot does not sit
+            // under the caption it is supposed to sit below.
+            readonly property int plotHead: 10
+            readonly property int plotFloor: plotH - 1   // the baseline
+            // The plot's pixel span for the whole value range (baseline minus
+            // headroom). Shared by the dot's y and the ring's offset so the two
+            // series can never be drawn against different scales.
+            readonly property real vSpan: plotFloor - plotHead
+            // Half a dot plus a pixel of inset per side, so lane 1's marker sits
+            // fully inside. The old inset was 4 against a 12 px dot: lane 1
+            // landed at x = -2 and the card's own edge ate half the leftmost
+            // measurement.
+            readonly property real plotInset: 7
+            readonly property real laneStep: (width - 2 * plotInset) / (lanesMax - 1)
+            // Room reserved under the plot for lane numbers and the legend, so
+            // the box keeps one height whether or not there is data to label.
+            readonly property int axisRowH: 12
+            readonly property int legendRowH: 13
             readonly property real peak: {
               var m = 1
               for (var i = 0; i < root.speedCurve.pts.length; i++) {
@@ -679,6 +710,31 @@ Panel {
               anchors.topMargin: Style.space(4)   // matches the +Style.space(4) in height
               height: speedCurveChart.plotH
 
+              // The floor. Without a baseline the marks float and there is no
+              // visual zero, so "half as high" carries no meaning. Anchored to
+              // nothing and positioned by coordinate, like everything else here.
+              Rectangle {
+                x: speedCurveChart.plotInset
+                y: curvePlot.height - 1
+                width: curvePlot.width - 2 * speedCurveChart.plotInset
+                height: 1
+                color: root.barForeground
+                opacity: 0.22
+              }
+
+              Text {
+                // The scale's zero, so the baseline is a value and not
+                // decoration. The top of the range is the peak point's own
+                // number, printed beside it by the delegate below.
+                text: "0"
+                color: root.barForeground
+                opacity: 0.45
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                x: 0
+                y: curvePlot.height - height
+              }
+
               Repeater {
                 model: root.speedCurve.pts.length
                 delegate: Item {
@@ -694,9 +750,12 @@ Panel {
                   // No anchors on this item: x/y are assigned directly, and an
                   // item with anchors whose x/y bind to something else is a Qt
                   // runtime error, not a warning you can ignore.
-                  x: Math.round(4 + speedCurveChart.laneStep * ((ok ? pd.lane : 1) - 1) - width / 2)
-                  y: root.curveY(ok ? pd.rate : 0, curvePlot.height,
-                                 speedCurveChart.peak) - height / 2
+                  x: Math.round(speedCurveChart.plotInset
+                                + speedCurveChart.laneStep * ((ok ? pd.lane : 1) - 1)
+                                - width / 2)
+                  y: root.curveMarkY(ok ? pd.rate : 0, speedCurveChart.plotHead,
+                                     speedCurveChart.plotFloor,
+                                     speedCurveChart.peak) - height / 2
 
                   // per-lane tok/s — the number that pays your latency bill.
                   // Dimmed past the knee, so "stop here" is visible without a
@@ -711,17 +770,20 @@ Panel {
 
                   // cumulative tok/s — the ceiling the card is actually at.
                   // anchors.centerIn + verticalCenterOffset. The offset is a
-                  // pure difference of two scaled values, so the peak/plotH
-                  // terms of the dot's own y cancel out:
-                  //   yCum - yRate = plotH*(rate-peak)/peak - plotH*(cum-peak)/peak
-                  // Never "simplify" this back to a direct y: the dot above
-                  // already anchors to centerIn, and a direct y on an anchored
-                  // item is the bug class Qt refuses to render.
+                  // pure difference of two values through the same linear map, so
+                  // the base terms of the dot's own y cancel:
+                  //   yCum - yRate = vSpan*(rate-peak)/peak - vSpan*(cum-peak)/peak
+                  //                        = vSpan*(rate-cum)/peak
+                  // vSpan, not curvePlot.height, because that is the pixel span
+                  // curveMarkY actually maps values onto. Never "simplify" this
+                  // back to a direct y: the dot above already anchors to centerIn,
+                  // and a direct y on an anchored item is the bug class Qt refuses
+                  // to render.
                   Rectangle {
                     visible: curvePoint.ok && curvePoint.pd.cum > curvePoint.pd.rate * 1.02
                     anchors.centerIn: parent
                     anchors.verticalCenterOffset: Math.round(
-                        curvePlot.height * (curvePoint.ok
+                        speedCurveChart.vSpan * (curvePoint.ok
                             ? (curvePoint.pd.rate - curvePoint.pd.cum)
                               / speedCurveChart.peak : 0))
                     width: 11; height: 11; radius: 5.5
@@ -730,7 +792,100 @@ Panel {
                     border.color: root.barForeground
                     opacity: 0.45
                   }
+
+                  // The number each mark stands for. "The graph shows nothing"
+                  // was the complaint at two honest data points, and the marks
+                  // were not the problem — no text on the card ever said 311 or
+                  // 147, so there was nothing to read. Placed to the RIGHT of its
+                  // dot (the cumulative ring rides above the dot, so the two
+                  // never stack), flipped left for the last lane so the card's
+                  // edge cannot eat it. The offset runs from the dot's CENTRE to
+                  // the label's NEAR EDGE; an earlier version centred the text on
+                  // the delegate's right edge, and a 3-digit label then started
+                  // inside the 12 px delegate with the dot painted over its
+                  // leading digit — "311" read as "11". Pure x/y: this delegate
+                  // positions by coordinate, and an item carrying both anchors
+                  // and a bound x renders as nothing at all.
+                  Text {
+                    readonly property bool fitsRight: curvePoint.ok
+                        && (!curvePoint.pd || !isFinite(curvePoint.pd.lane)
+                            || curvePoint.pd.lane < speedCurveChart.lanesMax)
+                    visible: curvePoint.ok && speedCurveChart.laneStep >= 26
+                    text: "" + Math.round(curvePoint.pd ? curvePoint.pd.rate : 0)
+                    color: root.barForeground
+                    opacity: 0.8
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.bodySmall
+                    x: fitsRight ? (curvePoint.width / 2 + 6)
+                                 : (curvePoint.width / 2 - width - 6)
+                    y: curvePoint.height / 2 - height / 2
+                  }
                 }
+              }
+            }
+
+            // Lane numbers, so the x axis states what its positions mean. Each
+            // one is centred on the same expression its dot uses (minus the dot's
+            // width instead of the marker's), because putting these in a Row
+            // would space them 1,2,3 pixels apart rather than at their lanes.
+            Repeater {
+              model: speedCurveChart.lanesMax
+              delegate: Text {
+                required property int index
+                readonly property int lane: index + 1
+                text: "" + lane
+                color: root.barForeground
+                opacity: root.speedCurve.present ? 0.55 : 0.35
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                x: Math.round(speedCurveChart.plotInset
+                              + speedCurveChart.laneStep * (lane - 1)
+                              - implicitWidth / 2)
+                y: curvePlot.y + curvePlot.height + 2
+              }
+            }
+
+            // Which mark is which. The filled dot and the hollow ring sit at
+            // different heights for the same lane, and nothing on the card used
+            // to say that one is per-lane throughput and the other is the
+            // aggregate, which is the difference between "147 tok/s each" and
+            // "294 tok/s total" — the two numbers most likely to be misread.
+            Row {
+              id: curveLegend
+              x: 0
+              y: curvePlot.y + curvePlot.height + 2 + speedCurveChart.axisRowH
+              spacing: Style.space(3)
+              visible: root.speedCurve.present
+
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: 7; height: 7; radius: 3.5
+                color: root.barForeground
+                opacity: 0.95
+              }
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: "per lane"
+                color: root.barForeground
+                opacity: 0.6
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: 9; height: 9; radius: 4.5
+                color: "transparent"
+                border.width: 1
+                border.color: root.barForeground
+                opacity: 0.45
+              }
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: "total"
+                color: root.barForeground
+                opacity: 0.6
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
               }
             }
           }
