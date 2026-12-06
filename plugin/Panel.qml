@@ -89,6 +89,24 @@ Panel {
     }
   }
 
+  // Age of the curve being shown, for the caption. A card that reads
+  // "avg of 8 measured" with no date asks the reader to assume the number
+  // describes this boot; the guards that protect the file from being blanked
+  // are exactly what can leave an old one standing.
+  function curveAge(stamp) {
+    if (!stamp) {
+      return ""
+    }
+    var hrs = Math.round((Date.now() / 1000 - stamp) / 3600)
+    if (hrs < 1) {
+      return " · just now"
+    }
+    if (hrs < 48) {
+      return " · " + hrs + "h ago"
+    }
+    return " · " + Math.round(hrs / 24) + "d ago"
+  }
+
   property bool curvePreviewWanted: false
 
   // ---- cardmode config (gear icon, bottom-right) ---------------------------
@@ -603,9 +621,15 @@ Panel {
               // sweep and inferred real traffic — a reader is entitled to know
               // which of the two is carrying a given lane.
               text: root.speedCurve.present
-                    ? "tok/s per lane · avg of " + root.speedCurve.nSweep + " measured + "
-                      + root.speedCurve.nObs + " observed"
+                    // "lane samples", not "measurements": field 3 counts
+                    // lane-runs, so a single 8-lane batch contributes 8 to it.
+                    // A reader comparing two models' cards would otherwise be
+                    // comparing lane-runs and calling them sweeps.
+                    ? "tok/s per lane · " + root.speedCurve.nSweep
+                      + " lane samples + " + root.speedCurve.nObs
+                      + " observations"
                       + (root.speedCurve.knee > 0 ? " · knee at " + root.speedCurve.knee : "")
+                      + root.curveAge(root.speedCurve.stamp)
                     : "speed curve: none for this model yet — run omabench.py sweep"
               color: Commons.Color.tooltip.text
               opacity: root.speedCurve.present ? 0.75 : 0.5
@@ -1184,6 +1208,20 @@ Panel {
         }
         // fields: name | stamp | knee | "n_sweep n_obs" | "lane rate cum" [ | … ]
         var f = line.split("|")
+        // Cross-check the name the exporter wrote into field 0 against the file
+        // we actually asked for. Both sides key the filename on a slug, and two
+        // models chosen by PATH can share a basename: /models/a/qwen.gguf and
+        // /models/b/qwen.gguf both slug to qwen-gguf, so the wrong model's curve
+        // can arrive under the right filename. Before the basename fallback that
+        // case honestly showed "none for this model yet"; after it, without this
+        // check, it would show someone else's curve, knee and provenance as if
+        // they described the resident model. Discarding the line restores the
+        // honest hint, and the next 2s tick re-reads the right file.
+        if (root.curveSlug(f[0] || "") !== root.curveSlugNow) {
+          root.speedCurve = ({present: false, name: f[0] || "",
+                              knee: 0, nSweep: 0, nObs: 0, pts: [], stamp: 0})
+          return
+        }
         var pts = []
         for (var i = 4; i < f.length; i++) {
           var t = f[i].trim().split(/\s+/)
@@ -1198,7 +1236,12 @@ Panel {
         root.speedCurve = ({present: pts.length > 0, name: f[0] || "",
                             knee: parseInt(f[2] || "0", 10) || 0,
                             nSweep: parseInt(nc[0] || "0", 10) || 0,
-                            nObs: parseInt(nc[1] || "0", 10) || 0, pts: pts})
+                            nObs: parseInt(nc[1] || "0", 10) || 0, pts: pts,
+                            // Field 1 has always carried the export timestamp and
+                            // was thrown away. The writers now decline to refresh
+                            // this file when they have nothing valid to say, which
+                            // means what is on disk can be older than it looks.
+                            stamp: parseInt(f[1] || "0", 10) || 0})
       }
     }
   }
