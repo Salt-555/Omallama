@@ -633,11 +633,15 @@ Panel {
               isFinite(n) && n >= 1 ? Math.min(12, n) : 4
             }
             readonly property int lanesMax: Math.max(2, bootedSlots)
-            readonly property int plotH: 44
+            // Height is a popup's cheapest currency. 44 px compressed the whole
+            // 0..peak range into ~33 px of travel, so a 306-vs-59 collapse read
+            // as a gentle slope. Style.space() so it grows with the theme's font
+            // scale like the card's width does.
+            readonly property int plotH: Style.space(128)
             // Pixels of clearance between the plot's top edge and the highest a
             // mark's CENTRE may go, so the peak measurement's dot does not sit
             // under the caption it is supposed to sit below.
-            readonly property int plotHead: 10
+            readonly property int plotHead: Style.space(12)
             readonly property int plotFloor: plotH - 1   // the baseline
             // The plot's pixel span for the whole value range (baseline minus
             // headroom). Shared by the dot's y and the ring's offset so the two
@@ -647,12 +651,21 @@ Panel {
             // fully inside. The old inset was 4 against a 12 px dot: lane 1
             // landed at x = -2 and the card's own edge ate half the leftmost
             // measurement.
-            readonly property real plotInset: 7
+            readonly property real plotInset: Style.space(7)
             readonly property real laneStep: (width - 2 * plotInset) / (lanesMax - 1)
             // Room reserved under the plot for lane numbers and the legend, so
             // the box keeps one height whether or not there is data to label.
-            readonly property int axisRowH: 12
-            readonly property int legendRowH: 13
+            readonly property int axisRowH: Style.space(14)
+            readonly property int legendRowH: Style.space(16)
+            // The knee marker's colour is a literal, on purpose. Every colour
+            // ROLE in the active theme is achromatic — colors.toml sets
+            // accent #8d8d8d, yellow #cecece (which IS Commons.Color.warning,
+            // since warning resolves to the theme's yellow/color3) and
+            // red #a4a4a4 (urgent) — so any role-based choice here renders
+            // grey-on-grey and the marker vanishes. A data marker's identity
+            // cannot ride on palette roles on this theme. One line to change if
+            // the literal ever clashes with a future theme.
+            readonly property color kneeColor: "#ffb86c"
             readonly property real peak: {
               var m = 1
               for (var i = 0; i < root.speedCurve.pts.length; i++) {
@@ -757,14 +770,36 @@ Panel {
                                      speedCurveChart.plotFloor,
                                      speedCurveChart.peak) - height / 2
 
+                  // One source for the cumulative series' displacement from this
+                  // lane's own per-lane dot. The ring AND its number read this,
+                  // so a number can never sit next to the wrong mark.
+                  readonly property bool cumShown: ok && pd !== null
+                                                   && isFinite(pd.cum)
+                                                   && pd.cum > pd.rate * 1.02
+                  readonly property int cumOffset: cumShown
+                      ? Math.round(speedCurveChart.vSpan
+                                   * (pd.rate - pd.cum) / speedCurveChart.peak)
+                      : 0
+                  // The lane a sweep measured as the knee: this lane's dot takes
+                  // the theme's accent so "stop here" is locatable at a glance.
+                  readonly property bool isKnee: ok && root.speedCurve.knee > 0
+                                                 && pd.lane === root.speedCurve.knee
+
                   // per-lane tok/s — the number that pays your latency bill.
                   // Dimmed past the knee, so "stop here" is visible without a
                   // second caption.
                   Rectangle {
                     anchors.centerIn: parent
-                    width: 7; height: 7; radius: 3.5
-                    color: root.barForeground
+                    // Size carries the knee as well as colour so the marker
+                    // survives even a monochrome palette; colour comes from
+                    // speedCurveChart.kneeColor (see the reason there — no
+                    // theme role on this theme is chromatic).
+                    width: curvePoint.isKnee ? 9 : 7
+                    height: width; radius: width / 2
+                    color: curvePoint.isKnee ? speedCurveChart.kneeColor
+                                             : root.barForeground
                     opacity: (root.speedCurve.knee > 0 && curvePoint.ok
+                              && curvePoint.pd
                               && curvePoint.pd.lane > root.speedCurve.knee) ? 0.4 : 0.95
                   }
 
@@ -780,17 +815,34 @@ Panel {
                   // and a direct y on an anchored item is the bug class Qt refuses
                   // to render.
                   Rectangle {
-                    visible: curvePoint.ok && curvePoint.pd.cum > curvePoint.pd.rate * 1.02
+                    visible: curvePoint.cumShown
                     anchors.centerIn: parent
-                    anchors.verticalCenterOffset: Math.round(
-                        speedCurveChart.vSpan * (curvePoint.ok
-                            ? (curvePoint.pd.rate - curvePoint.pd.cum)
-                              / speedCurveChart.peak : 0))
+                    anchors.verticalCenterOffset: curvePoint.cumOffset
                     width: 11; height: 11; radius: 5.5
                     color: "transparent"
                     border.width: 1
                     border.color: root.barForeground
                     opacity: 0.45
+                  }
+
+                  // The cumulative number, same side rule as the per-lane one so
+                  // the two series read as columns. Dimmer than the per-lane
+                  // value on purpose: the number that pays your latency bill is
+                  // the per-lane one, and a card where both numbers shout gives
+                  // the eye nothing to rank.
+                  Text {
+                    readonly property bool fitsRight: curvePoint.ok
+                        && (!curvePoint.pd || !isFinite(curvePoint.pd.lane)
+                            || curvePoint.pd.lane < speedCurveChart.lanesMax)
+                    visible: curvePoint.cumShown && speedCurveChart.laneStep >= 26
+                    text: "" + Math.round(curvePoint.pd ? curvePoint.pd.cum : 0)
+                    color: root.barForeground
+                    opacity: 0.55
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.bodySmall
+                    x: fitsRight ? (curvePoint.width / 2 + 6)
+                                 : (curvePoint.width / 2 - width - 6)
+                    y: curvePoint.height / 2 - height / 2 + curvePoint.cumOffset
                   }
 
                   // The number each mark stands for. "The graph shows nothing"
@@ -882,6 +934,26 @@ Panel {
               Text {
                 anchors.verticalCenter: parent.verticalCenter
                 text: "total"
+                color: root.barForeground
+                opacity: 0.6
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+              // Only appears once a sweep has actually measured a knee; passive
+              // traffic cannot produce one (see knee() in omabench.py), so an
+              // always-visible entry would be a legend for a mark that never
+              // exists.
+              Rectangle {
+                visible: root.speedCurve.knee > 0
+                anchors.verticalCenter: parent.verticalCenter
+                width: 9; height: 9; radius: 4.5
+                color: speedCurveChart.kneeColor
+                opacity: 0.95
+              }
+              Text {
+                visible: root.speedCurve.knee > 0
+                anchors.verticalCenter: parent.verticalCenter
+                text: "knee"
                 color: root.barForeground
                 opacity: 0.6
                 font.family: Style.font.family
