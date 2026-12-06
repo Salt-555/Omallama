@@ -191,13 +191,106 @@ def test_watch_seeds_then_records_and_writes_one_file(tmp_path, monkeypatch):
     assert [l["kind"] for l in lines] == ["sample", "sample", "req"]
     assert lines[2]["engine"] == "M" and lines[2]["decode_tok_s"] == 180.0
 
-def test_prune_keeps_the_newest_captures(tmp_path, monkeypatch):
+def test_prune_deletes_captures_past_the_day_window(tmp_path, monkeypatch):
+    # Retention is measured in DAYS because that is the unit a capture file is
+    # now named for. The retired rule counted FILES while one `watch` run wrote
+    # exactly one file of any size, so a single long capture could outrun "keep
+    # 30" — the cap never bound the thing it existed to bound.
     monkeypatch.setattr(omabench, "STATE_DIR", str(tmp_path))
-    for i in range(5):
-        (tmp_path / f"passive-2026010{i}.jsonl").write_text("")
-        os.utime(tmp_path / f"passive-2026010{i}.jsonl", (1000 + i, 1000 + i))
-    omabench.prune_captures(keep=2)
-    assert len(list(tmp_path.glob("passive-*.jsonl"))) == 2
+    now = 1_800_000_000
+    ages = {"passive-20260101.jsonl": 40, "passive-20260102.jsonl": 31,
+            "passive-20260103.jsonl": 30, "passive-20260104.jsonl": 2}
+    for name, days in ages.items():
+        p = tmp_path / name
+        p.write_text("{}\n")
+        os.utime(p, (now - days * 86400,) * 2)
+    gone = omabench.prune_captures(days=30, now=now)
+    assert sorted(gone) == ["passive-20260101.jsonl", "passive-20260102.jsonl"]
+    assert len(list(tmp_path.glob("passive-*.jsonl"))) == 2, \
+        "exactly 30 days old is inside the window, not past it"
+
+
+def test_parked_corrupt_profiles_are_pruned_too(tmp_path, monkeypatch):
+    # save_profile parks an unreadable profile rather than overwrite measured
+    # history, and the code's own comment admitted "nothing ever prunes parked
+    # files" — a permanent tenancy for bytes no one can read. Parking is to
+    # preserve them from a bad write, not to keep them forever.
+    monkeypatch.setattr(omabench, "STATE_DIR", str(tmp_path))
+    now = 1_800_000_000
+    for name, days in (("m-model-slots4.corrupt-1700000000", 90),
+                       ("m-model-slots4.corrupt-1700005000", 3)):
+        p = tmp_path / name
+        p.write_text("garbage")
+        os.utime(p, (now - days * 86400,) * 2)
+    gone = omabench.prune_captures(days=30, now=now)
+    assert gone == ["m-model-slots4.corrupt-1700000000"]
+    assert (tmp_path / "m-model-slots4.corrupt-1700005000").exists()
+
+
+def test_captures_are_one_file_per_day(tmp_path):
+    a = omabench.capture_path(now=1_800_000_000, state_dir=str(tmp_path))
+    b = omabench.capture_path(now=1_800_000_000 + 3600, state_dir=str(tmp_path))
+    assert a == b, "hours inside one day must not open a second file"
+    nxt = omabench.capture_path(now=1_800_000_000 + 86400,
+                                state_dir=str(tmp_path))
+    assert nxt != a and os.path.basename(nxt).startswith("passive-")
+
+
+def test_a_day_over_the_ceiling_splits_into_parts(tmp_path, monkeypatch):
+    # BOTH roots get redirected. load_passive walks STATE_DIR *and*
+    # LEGACY_SESSIONS, so patching one still reads whatever real stores are on the
+    # box, and the assertion silently measures the machine instead of the fixture.
+    monkeypatch.setattr(omabench, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(omabench, "LEGACY_SESSIONS", str(tmp_path / "none"))
+    monkeypatch.setattr(omabench, "PASSIVE_DAY_BYTES", 10)
+    now = 1_800_000_000
+    row = json.dumps({"kind": "req", "engine": "M", "time": 1000.0,
+                      "duration_s": 5.0, "decode_tok_s": 200.0})
+    paths = []
+    for _ in range(3):
+        p = omabench.capture_path(now=now, state_dir=str(tmp_path))
+        paths.append(p)
+        with open(p, "w") as fh:                # one row is already over 10 B
+            fh.write(row + "\n")
+    names = [os.path.basename(p) for p in paths]
+    assert names[0].endswith(".jsonl") and names[1].endswith("-p2.jsonl") \
+        and names[2].endswith("-p3.jsonl"), names
+    # Every part keeps the `passive-` prefix and stays .jsonl, or the loader
+    # silently stops reading the tail of a busy day and the curve loses its
+    # newest traffic while looking healthy.
+    assert all(n.startswith("passive-") for n in names)
+    loaded = omabench.load_passive()
+    assert {os.path.basename(k) for k in loaded} == set(names), \
+        "a split day must load as completely as a whole one"
+    assert all(len(v) == 1 for v in loaded.values())
+
+
+def test_rotation_prunes_a_long_capture_mid_run(tmp_path, monkeypatch):
+    # cmd_watch used to prune ONCE, at startup. A 12-hour capture grew straight
+    # through the window it started inside, and if `watch` was never run again
+    # nothing was ever culled at all. Rotation is now the prune point.
+    monkeypatch.setattr(omabench, "STATE_DIR", str(tmp_path))
+    now = 1_800_000_000
+    old = tmp_path / "passive-old-day.jsonl"
+    old.write_text("{}\n")
+    os.utime(old, (now - 60 * 86400,) * 2)
+    yesterday = omabench.capture_path(now=now - 86400, state_dir=str(tmp_path))
+    path, gone = omabench.rotate(yesterday, now=now)
+    assert path != yesterday, "midnight must move the pen"
+    assert gone == ["passive-old-day.jsonl"]
+
+
+def test_a_steady_run_does_not_prune_on_every_sample(tmp_path, monkeypatch):
+    # Pruning at rotation, not per sample: listdir + stat every 15 s for no
+    # reason is work, and a 12-hour capture would do it ~2880 times.
+    monkeypatch.setattr(omabench, "STATE_DIR", str(tmp_path))
+    now = 1_800_000_000
+    p = omabench.capture_path(now=now, state_dir=str(tmp_path))
+    calls = []
+    monkeypatch.setattr(omabench, "prune_captures",
+                        lambda *a, **k: calls.append(1) or [])
+    same, gone = omabench.rotate(p, now=now + 60)
+    assert same == p and gone == [] and calls == []
 
 def test_request_concurrency_is_measured_at_its_midpoint():
     reqs = [{"start": 0.0, "duration_s": 10.0},

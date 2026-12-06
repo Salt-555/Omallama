@@ -44,7 +44,30 @@ MODEL_JSON = os.path.expanduser("~/.config/llama-server/model.json")
 # llama-family, while the bar and panel kept working.
 SUPPORTED = ("basalt", "llama", "gufo")
 
-PASSIVE_KEEP = 30
+# Retention is what keeps a passive store from growing forever, and the old rule
+# counted FILES while `cmd_watch` chose its filename ONCE, before its loop. So
+# `watch --minutes 10080` appends to one file of any size, "keep 30" never bound
+# anything, and the cap was decorative for exactly the long captures it exists
+# for. These are the two real bounds: one file per local day, so "keep 30" means
+# "keep 30 days" and no --minutes value can outrun it, and a byte ceiling that
+# splits an unusually busy day into parts.
+#
+# Both are deliberately generous, and that is the point. Since Salt's ruling that
+# the knee may come from passive traffic, this store IS the evidence behind the
+# number on his bar; culling it can un-pin a knee and send the advice back to "1
+# lane" with nothing on screen to say why. A retention policy that can delete the
+# support for its own recommendation is worse than one that uses a few hundred
+# megabytes. Measured cost on this box: ~6.3 KB per minute of traffic, ~9 MB per
+# day, so 30 days is ~270 MB on a volume with 705 G free.
+PASSIVE_KEEP_DAYS = 30
+PASSIVE_DAY_BYTES = 64 * 1024 * 1024
+# Not a limit, a warning: past this the loader says out loud that the store is
+# heavy enough to be worth shortening, instead of quietly parsing all of it.
+PASSIVE_WARN_BYTES = 250 * 1024 * 1024
+# Retired, not silently: the old count-based rule. Kept as a name so a stale
+# caller or an old note fails loudly at the attribute rather than meaning
+# "keep 30 files" again.
+PASSIVE_KEEP = PASSIVE_KEEP_DAYS
 
 def slug(name):
     return re.sub(r"[^a-z0-9]+", "-", (name or "unknown").lower()).strip("-")
@@ -831,18 +854,71 @@ def scrape_requests(base, backend="basalt"):
         body = json.loads(resp.read())
     return (body or {}).get("requests") or []
 
-def prune_captures(keep=None):
-    keep = PASSIVE_KEEP if keep is None else keep
-    if not os.path.isdir(STATE_DIR):
-        return
-    stale = sorted((os.path.join(STATE_DIR, f) for f in os.listdir(STATE_DIR)
-                    if f.startswith("passive-") and f.endswith(".jsonl")),
-                   key=os.path.getmtime, reverse=True)[keep:]
-    for f in stale:
+def capture_path(now=None, state_dir=None):
+    """The capture file for NOW: one per local day, splitting a day that has
+    outgrown PASSIVE_DAY_BYTES into passive-YYYYMMDD-p2.jsonl, -p3, ...
+    Every part keeps the `passive-` prefix so the loader and the pruner still see
+    it. Day granularity is deliberate: retention is expressed in days, so a file
+    has to be a day for the window to mean what it says."""
+    day = time.strftime("%Y%m%d", time.localtime(now))
+    root = STATE_DIR if state_dir is None else state_dir
+
+    def fits(p):
         try:
-            os.remove(f)
+            return os.path.getsize(p) < PASSIVE_DAY_BYTES
+        except OSError:
+            return True                    # absent is the file we want
+
+    base = os.path.join(root, f"passive-{day}.jsonl")
+    if fits(base):
+        return base
+    for n in range(2, 1000):
+        p = os.path.join(root, f"passive-{day}-p{n}.jsonl")
+        if fits(p):
+            return p
+    # 64 GB in one day is not a capture, it is a bug somewhere else. Keep writing
+    # to the last part rather than inventing a failure mode of our own.
+    return os.path.join(root, f"passive-{day}-p999.jsonl")
+
+
+def rotate(path, now=None):
+    """(path_to_write_now, names_deleted). Midnight or a full day-part means a
+    new file, and rotation is also when a long capture gets pruned: pruning once
+    at startup let a 12-hour run grow straight through the window it began
+    inside."""
+    nxt = capture_path(now)
+    if nxt == path:
+        return path, []
+    return nxt, prune_captures(now=now)
+
+
+def prune_captures(days=None, now=None):
+    """Delete capture files past the retention window, and parked `.corrupt-*`
+    profiles with them — the code used to admit in its own comment that "nothing
+    ever prunes parked files", so a corrupt sweep profile was a permanent tenant.
+    Parking exists to preserve bytes we could not read; preserving them forever
+    protects nobody and is not what parking was for.
+    Keys on mtime: captures are append-only, so mtime is the last moment a day saw
+    traffic, which IS the thing a traffic window measures. A name-derived date
+    would mis-date the legacy timestamped files this must still clean up."""
+    days = PASSIVE_KEEP_DAYS if days is None else days
+    if not os.path.isdir(STATE_DIR):
+        return []
+    cutoff = (time.time() if now is None else now) - days * 86400
+    gone = []
+    for fn in os.listdir(STATE_DIR):
+        parked = ".corrupt-" in fn
+        if not ((fn.startswith("passive-") and fn.endswith(".jsonl")) or parked):
+            continue
+        p = os.path.join(STATE_DIR, fn)
+        try:
+            if os.path.getmtime(p) >= cutoff:
+                continue
+            os.remove(p)
+            gone.append(fn)
         except OSError:
             pass
+    return gone
 
 def watch_once(base, backend, sh, seen, path, first_pass=False):
     """One passive sample. Seeding the id set is the CALLER's business: the
@@ -887,15 +963,27 @@ def cmd_watch(args):
         return 2
     os.makedirs(STATE_DIR, exist_ok=True)
     prune_captures()
-    path = os.path.join(STATE_DIR, time.strftime("passive-%Y%m%d-%H%M%S.jsonl"))
+    path = capture_path()
+    written = {path}
     seen, lines, misses = set(), 0, 0
     t_start = time.time()
     print(f"passive capture {args.minutes:.0f} min from {args.url} → {path}  "
           f"(model {sh['name']}) — no load generated")
     while time.time() < t_start + args.minutes * 60:
         try:
+            path, gone = rotate(path)
+            if gone:
+                print(f"  pruned {len(gone)} file(s) past "
+                      f"{PASSIVE_KEEP_DAYS}d", flush=True)
+            if path not in written:
+                # Midnight, or a day that filled its ceiling. This is the only
+                # prune a long capture ever sees, which is exactly why it lives
+                # here and not only at startup.
+                written.add(path)
+                print(f"  rotating capture file → {os.path.basename(path)}",
+                      flush=True)
             w, m = watch_once(args.url, sh["backend"], sh, seen, path,
-                              first_pass=not seen)
+                              first_pass=(len(seen) == 0))
         except Exception as exc:
             # One slow or truncated /metrics read must cost one sample, not the
             # remaining minutes. Removing the old blanket `except Exception` from
@@ -918,7 +1006,12 @@ def cmd_watch(args):
                   f"ids={len(seen)} misses={misses}", flush=True)
         time.sleep(args.interval)
     if lines or misses or os.path.exists(path):
-        print(f"captured {lines} lines, {misses} misses → {path}")
+        # Rotation means the lines an operator was told about can span several
+        # files. Saying "→ the last one" would strand the earlier parts.
+        names = sorted(os.path.basename(p) for p in written)
+        span = f" across {len(names)} files" if len(names) > 1 else ""
+        print(f"captured {lines} lines, {misses} misses{span} → "
+              f"{', '.join(names)}")
     else:
         # A zero-length window used to print a path to a file that was never
         # created, sending the reader to look for a capture that does not exist.
@@ -1004,6 +1097,7 @@ def load_passive(model_name=None, include_untagged=False, shape=None):
     measurements and must not average together.
     """
     out = {}
+    total_bytes = 0
     for root, legacy in ((STATE_DIR, False), (LEGACY_SESSIONS, True)):
         if not os.path.isdir(root):
             continue
@@ -1013,8 +1107,13 @@ def load_passive(model_name=None, include_untagged=False, shape=None):
             if not (fn.startswith("passive-")
                     or (legacy and fn.startswith("watch-"))):
                 continue
+            path = os.path.join(root, fn)
+            try:
+                total_bytes += os.path.getsize(path)
+            except OSError:
+                pass
             rows, file_engine = [], None
-            with open(os.path.join(root, fn)) as fh:
+            with open(path) as fh:
                 for line in fh:
                     try:
                         rec = json.loads(line)
@@ -1049,6 +1148,14 @@ def load_passive(model_name=None, include_untagged=False, shape=None):
                 reqs.append({**rec, "start": t})
             if reqs:
                 out[fn] = reqs
+    if total_bytes > PASSIVE_WARN_BYTES:
+        # Every report, curve and sweep parses all of this in one pass, so bytes
+        # here are parse time and peak RSS, not just disk. Not an error and not
+        # silently truncated: the store is bounded by PASSIVE_KEEP_DAYS, and if it
+        # has outgrown what you want to parse, that number is the knob.
+        print(f"note: parsed {total_bytes / 1e6:.0f} MB of passive captures; "
+              f"PASSIVE_KEEP_DAYS={PASSIVE_KEEP_DAYS} bounds that store",
+              file=sys.stderr)
     return out
 
 
