@@ -882,18 +882,8 @@ Panel {
             // carry real implicit metrics; `contentItem: Item` appears nowhere
             // in /usr/share/omarchy/shell.
             implicitWidth: speedCurveTip.chartW
-            implicitHeight: curveCaption.height + Style.space(4)
-                            + speedCurveChart.plotH
-                            + speedCurveChart.axisRowH + speedCurveChart.legendRowH
-                            + speedCurveChart.provRowH
+            implicitHeight: speedCurveChart.plotH + speedCurveChart.axisRowH
 
-            // Slots this engine BOOTED with, published every poll (monitor.sh
-            // `slots_total` → BarWidget `.slotsTotal` → `s`). It used to also set
-            // the chart's lane axis; it no longer does (see lanesMax). What it is
-            // for now is provenance — deciding which curve points came from this
-            // boot and which from another shape — and it stays a constant for the
-            // life of the boot, which is what both uses need.
-            readonly property int bootedSlots: root.laneBooted
             // The lane axis is the model's SAMPLED history, not this boot's slot
             // count. Salt, 2026-12-06: "the charts that pop up that we built
             // should always show the maximum lanes that we have sampled for that
@@ -912,68 +902,11 @@ Panel {
               return m
             }
             readonly property int lanesMax: Math.max(2, sampledLanes)
-            // A lane whose evidence is all from some OTHER boot shape. Shape is
-            // `ctx`x`slots`, and this engine sizes the KV pool at full context per
-            // slot, so a 2-slot boot and a 4-slot boot are different machines for
-            // throughput purposes: halving the KV pool frees gigabytes for an MoE
-            // model's expert cache. Pooling them onto one axis is the ruling;
-            // pretending they are one machine is not. Hence the bracket below.
-            function isForeign(pd) {
-              if (speedCurveChart.bootedSlots <= 0) return false
-              if (!pd || !pd.shapes || pd.shapes.length === 0) return false
-              var suffix = "x" + speedCurveChart.bootedSlots
-              for (var i = 0; i < pd.shapes.length; i++)
-                if (String(pd.shapes[i]).slice(-suffix.length) === suffix)
-                  return false
-              return true
-            }
-            readonly property bool anyForeign: {
-              for (var i = 0; i < root.speedCurve.pts.length; i++)
-                if (speedCurveChart.isForeign(root.speedCurve.pts[i])) return true
-              return false
-            }
-            // Which boots the foreign lanes came from, spelled out rather than
-            // implied, because "some of this is from elsewhere" asks the reader to
-            // trust the card. Sorted so the label never reshuffles itself between
-            // refreshes.
-            readonly property string foreignSigs: {
-              var out = []
-              for (var i = 0; i < root.speedCurve.pts.length; i++) {
-                var pd = root.speedCurve.pts[i]
-                if (!speedCurveChart.isForeign(pd)) continue
-                var sh = pd.shapes || []
-                for (var j = 0; j < sh.length; j++)
-                  if (out.indexOf(sh[j]) < 0) out.push(sh[j])
-              }
-              return out.sort().join("/")
-            }
-            // Vertical room for that label, and only when there is something to
-            // say: an empty row under a curve with no pooled boots is a gap that
-            // reads as missing data.
-            readonly property int provRowH: anyForeign ? Style.space(24) : 0
-            // The bracket spans the foreign LANES, not the whole axis, so it
-            // points at the lanes it qualifies instead of captioning the chart.
-            readonly property int firstForeignLane: {
-              var m = 0
-              for (var i = 0; i < root.speedCurve.pts.length; i++) {
-                var p = root.speedCurve.pts[i]
-                if (isForeign(p) && (m === 0 || p.lane < m)) m = p.lane
-              }
-              return m
-            }
-            readonly property int lastForeignLane: {
-              var m = 0
-              for (var i = 0; i < root.speedCurve.pts.length; i++) {
-                var p = root.speedCurve.pts[i]
-                if (isForeign(p) && p.lane > m) m = p.lane
-              }
-              return m
-            }
-            // Height is a popup's cheapest currency. 44 px compressed the whole
-            // 0..peak range into ~33 px of travel, so a 306-vs-59 collapse read
-            // as a gentle slope. Style.space() so it grows with the theme's font
-            // scale like the card's width does.
-            readonly property int plotH: Style.space(128)
+            // Height is a popup's cheapest currency. With the top caption,
+            // legend and boot provenance row removed, give the plot the full
+            // vertical span so the 0..peak range reads cleanly. Style.space()
+            // grows with the theme's font scale like the card's width.
+            readonly property int plotH: Style.space(156)
             // Pixels of clearance between the plot's top edge and the highest a
             // mark's CENTRE may go, so the peak measurement's dot does not sit
             // under the caption it is supposed to sit below.
@@ -989,10 +922,8 @@ Panel {
             // measurement.
             readonly property real plotInset: Style.space(7)
             readonly property real laneStep: (width - 2 * plotInset) / (lanesMax - 1)
-            // Room reserved under the plot for lane numbers and the legend, so
-            // the box keeps one height whether or not there is data to label.
+            // Room reserved under the plot for the lane axis labels only.
             readonly property int axisRowH: Style.space(14)
-            readonly property int legendRowH: Style.space(16)
             // The knee marker's colour is a literal, on purpose. Every colour
             // ROLE in the active theme is achromatic — colors.toml sets
             // accent #8d8d8d, yellow #cecece (which IS Commons.Color.warning,
@@ -1011,48 +942,10 @@ Panel {
               return m
             }
 
-            Text {
-              id: curveCaption
-              width: parent.width
-              // Wrapped, not elided. The card is Style.space(230) wide and the
-              // caption is monospace at Style.font.bodySmall: ~33 characters at
-              // the live theme's font scale, and a full line ("tok/s per lane ·
-              // 24 lane samples + 137 observations · knee at 4 · 3h ago") is 70+.
-              // ElideRight cut the right half, which is precisely where the knee
-              // and the age live, so the staleness warning this line exists to
-              // give was never on screen. Wrapping is safe for the card's height
-              // because contentItem's implicitHeight derives from this item's
-              // height, so the card grows to fit.
-              wrapMode: Text.WordWrap
-              // Provenance is printed because the curve is a blend of a gated
-              // sweep and inferred real traffic — a reader is entitled to know
-              // which of the two is carrying a given lane.
-              text: root.speedCurve.present
-                    // "lane samples", not "measurements": field 3 counts
-                    // lane-runs, so a single 8-lane batch contributes 8 to it.
-                    // A reader comparing two models' cards would otherwise be
-                    // comparing lane-runs and calling them sweeps.
-                    ? "tok/s per lane · " + root.speedCurve.nSweep
-                      + " lane samples + " + root.speedCurve.nObs
-                      + " observations"
-                      + (root.speedCurve.knee > 0
-                         ? " · knee at " + root.speedCurve.knee
-                           + (root.speedCurve.kneeSrc === "passive" ? " (passive)"
-                             : root.speedCurve.kneeSrc === "sweep" ? " (swept)"
-                             : "")
-                         : "")
-                      + root.curveAge(root.speedCurve.stamp)
-                    : (root.curveRejectedName !== ""
-                       ? "curve file names " + root.curveRejectedName
-                         + " — not this model; re-run omabench.py sweep"
-                       : "speed curve: none for this model yet — run omabench.py "
-                         + "sweep, or let watch-mode collect real traffic")
-              color: Commons.Color.tooltip.text
-              opacity: root.speedCurve.present ? 0.75 : 0.5
-              font.family: Style.font.family
-              font.pixelSize: Style.font.bodySmall
-            }
-
+            // ---- clean speed curve: plot + lane axis only -----------------
+            // The top caption block, bottom boot-provenance row and legend have
+            // been removed. The curve is the data; the lane numbers beneath it
+            // are the only axis label that earns space.
             // NOT a Row. A Row repositions its children and overwrites any x
             // you set on them, which would pin dots at 1,2,3… instead of their
             // real lane count. Absolute positioning in a plain Item is the only
@@ -1061,8 +954,7 @@ Panel {
               id: curvePlot
               anchors.left: parent.left
               anchors.right: parent.right
-              anchors.top: curveCaption.bottom
-              anchors.topMargin: Style.space(4)   // matches the +Style.space(4) in height
+              anchors.top: parent.top
               height: speedCurveChart.plotH
 
               // The floor. Without a baseline the marks float and there is no
@@ -1237,6 +1129,8 @@ Panel {
             // one is centred on the same expression its dot uses (minus the dot's
             // width instead of the marker's), because putting these in a Row
             // would space them 1,2,3 pixels apart rather than at their lanes.
+            // The boot-provenance bracket and the dot/ring legend that used to
+            // sit below this row have been removed for a clean chart.
             Repeater {
               model: speedCurveChart.lanesMax
               delegate: Text {
@@ -1251,130 +1145,6 @@ Panel {
                               + speedCurveChart.laneStep * (lane - 1)
                               - implicitWidth / 2)
                 y: curvePlot.y + curvePlot.height + 2
-              }
-            }
-
-            // Which boots the foreign lanes were measured on. A bracket under
-            // just those lanes, because the fact worth stating is not "some of
-            // this is elsewhere" but "lanes 3 and 4 are from a 262144x2 boot".
-            // The first attempt at this was an 8.5 px dagger on the lane number:
-            // in a 3x crop of the rendered card the axis digits came back with no
-            // mark on them at all. Evidence that cannot be seen asserts nothing,
-            // so it got a row of its own and the card pays 24 px for it.
-            Item {
-              id: curveProv
-              visible: speedCurveChart.anyForeign && root.speedCurve.present
-              x: 0
-              y: curvePlot.y + curvePlot.height + 2 + speedCurveChart.axisRowH
-              width: speedCurveChart.width
-              height: speedCurveChart.provRowH
-              readonly property real half: speedCurveChart.laneStep / 2
-              readonly property real x1: Math.max(
-                  0, speedCurveChart.plotInset
-                  + speedCurveChart.laneStep
-                    * (speedCurveChart.firstForeignLane - 1) - half)
-              readonly property real x2: Math.min(
-                  width, speedCurveChart.plotInset
-                  + speedCurveChart.laneStep
-                    * (speedCurveChart.lastForeignLane - 1) + half)
-
-              Rectangle {
-                x: curveProv.x1; y: 0
-                width: Math.max(0, curveProv.x2 - curveProv.x1); height: 1
-                color: root.barForeground; opacity: 0.45
-              }
-              Rectangle {
-                x: curveProv.x1; y: 0; width: 1; height: 4
-                color: root.barForeground; opacity: 0.45
-              }
-              Rectangle {
-                x: Math.max(0, curveProv.x2 - 1); y: 0; width: 1; height: 4
-                color: root.barForeground; opacity: 0.45
-              }
-              Text {
-                x: Math.max(0, Math.round((curveProv.x1 + curveProv.x2) / 2
-                                          - implicitWidth / 2))
-                y: 6
-                text: speedCurveChart.foreignSigs + " boot"
-                color: root.barForeground
-                opacity: 0.55
-                font.family: Style.font.family
-                font.pixelSize: Style.font.bodySmall
-              }
-            }
-
-            // Which mark is which. The filled dot and the hollow ring sit at
-            // different heights for the same lane, and nothing on the card used
-            // to say that one is per-lane throughput and the other is the
-            // aggregate, which is the difference between "147 tok/s each" and
-            // "294 tok/s total" — the two numbers most likely to be misread.
-            Row {
-              id: curveLegend
-              x: 0
-              y: curvePlot.y + curvePlot.height + 2 + speedCurveChart.axisRowH
-                 + speedCurveChart.provRowH
-              spacing: Style.space(3)
-              visible: root.speedCurve.present
-
-              Rectangle {
-                anchors.verticalCenter: parent.verticalCenter
-                width: 7; height: 7; radius: 3.5
-                color: root.barForeground
-                opacity: 0.95
-              }
-              Text {
-                anchors.verticalCenter: parent.verticalCenter
-                text: "per lane"
-                color: root.barForeground
-                opacity: 0.6
-                font.family: Style.font.family
-                font.pixelSize: Style.font.bodySmall
-              }
-              Rectangle {
-                anchors.verticalCenter: parent.verticalCenter
-                width: 9; height: 9; radius: 4.5
-                color: "transparent"
-                border.width: 1
-                border.color: root.barForeground
-                opacity: 0.45
-              }
-              Text {
-                anchors.verticalCenter: parent.verticalCenter
-                text: "total"
-                color: root.barForeground
-                opacity: 0.6
-                font.family: Style.font.family
-                font.pixelSize: Style.font.bodySmall
-              }
-              // Conditional because a card with no knee has no orange mark to
-              // explain, and an entry for a mark that never appears is a lie of
-              // its own. It used to be conditional for a different reason
-              // entirely ("passive traffic cannot produce one"); Salt ruled
-              // otherwise on 2026-12-06 and omabench now derives the knee from
-              // lanes backed by enough real traffic, so this entry can appear
-              // with no sweep having ever run, and the caption says "(passive)"
-              // when it does.
-              Rectangle {
-                visible: root.speedCurve.knee > 0
-                anchors.verticalCenter: parent.verticalCenter
-                // Hollow, because that is what a knee looks like on the chart
-                // now: a ring on the cumulative series, not a filled dot. The
-                // shape carries "which series" and the colour carries "knee",
-                // so the label stays one word.
-                width: 11; height: 11; radius: 5.5
-                color: "transparent"
-                border.width: 2
-                border.color: speedCurveChart.kneeColor
-                opacity: 0.95
-              }
-              Text {
-                visible: root.speedCurve.knee > 0
-                anchors.verticalCenter: parent.verticalCenter
-                text: "knee"
-                color: root.barForeground
-                opacity: 0.6
-                font.family: Style.font.family
-                font.pixelSize: Style.font.bodySmall
               }
             }
           }
