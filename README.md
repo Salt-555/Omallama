@@ -44,6 +44,7 @@ plugin/    Omarchy plugin (manifest + QML widget + panel + shell scripts)
 config/    serve.sh dispatcher, systemd user unit, example presets, modes.example.json
 cardmode/  Blackwell card-mode reconciler: daemon + nginx gate + systemd units
 gpu-power/ steady GPU power/clock profile + perf/watt sweep tooling (root)
+tools/     measurement: bench-lanes.py, watch-session.py, omabench.py (speed curves)
 install.sh installer (never overwrites your existing config)
 ```
 

@@ -1,0 +1,901 @@
+#!/usr/bin/env python3
+"""omabench — decode-speed curves for the model resident on :6969.
+
+Four subcommands, stdlib only:
+
+  sweep   walk a lane ladder on an idle engine and record per-lane and
+          cumulative tokens/s per lane count
+  watch   passively capture the engine's own per-request telemetry during real
+          work, so real traffic refines the curve without generating load
+  report  merge both sources into one blended curve, print the table with the
+          measured knee, and render the SVG
+  curve   print or refresh the one-line export the omallama widget tails
+
+The lane timer is imported from tools/bench-lanes.py rather than reimplemented,
+so there is one measurement in this repo. The engine is never restarted, never
+benchmarked while busy, and never sent load by `watch`, `report` or `curve`.
+"""
+
+import argparse
+import importlib.util
+import os
+import sys
+import json
+import re
+import statistics
+import threading
+import time
+import urllib.request
+import xml.sax.saxutils
+
+VERSION = "1.0.0"
+
+STATE_DIR = os.path.expanduser("~/.local/state/omallama/profiles")
+
+LEGACY_SESSIONS = os.path.expanduser("~/.config/llama-server/sessions")
+
+MODEL_JSON = os.path.expanduser("~/.config/llama-server/model.json")
+
+SUPPORTED = ("basalt", "llama")
+
+PASSIVE_KEEP = 30
+
+def slug(name):
+    return re.sub(r"[^a-z0-9]+", "-", (name or "unknown").lower()).strip("-")
+
+def shape(model_json=None):
+    """The serving shape from model.json. `parallel` (basalt), `n_parallel`
+    (llama.cpp presets) and `max_running_requests` (sglang) are one idea under
+    three keys; normalise to `parallel`."""
+    if model_json is None:
+        with open(MODEL_JSON) as fh:
+            model_json = json.load(fh)
+    return {
+        "name": model_json.get("name") or os.path.basename(model_json.get("model", "")),
+        "backend": model_json.get("backend", "llama"),
+        "max_context": model_json.get("max_context"),
+        "kv": model_json.get("kv"),
+        "spec_window": model_json.get("spec_window"),
+        "parallel": model_json.get("parallel",
+                      model_json.get("n_parallel",
+                      model_json.get("max_running_requests"))),
+    }
+
+def profile_name(shape_, slots=None):
+    return "{}-ctx{}-slots{}.json".format(
+        slug(shape_.get("name")), shape_.get("max_context"),
+        slots if slots else shape_.get("parallel"))
+
+def profile_path(shape_, slots=None):
+    return os.path.join(STATE_DIR, profile_name(shape_, slots))
+
+def load_profile(shape_, slots=None, path=None):
+    path = path or profile_path(shape_, slots)
+    prof = {}
+    if os.path.exists(path):
+        try:
+            with open(path) as fh:
+                prof = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            prof = {}
+    prof.setdefault("identity", {})
+    prof["identity"].update(shape_)
+    prof.setdefault("curve", [])
+    return prof
+
+def save_profile(prof, shape_, slots=None, path=None):
+    path = path or profile_path(shape_, slots)
+    prof["curve"] = sorted(prof.get("curve", []), key=lambda c: (c.get("lanes") or 0))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(prof, fh, indent=2)
+    os.replace(tmp, path)     # atomic: a crash mid-write must not eat a profile
+    return path
+
+FAMILIES = {
+    "sglang": ("sglang:num_running_reqs", "sglang:num_queue_reqs"),
+}
+
+DEFAULT_FAMILY = ("llamacpp:requests_processing", "llamacpp:requests_deferred")
+
+def parse_state(metrics, props, backend):
+    """Concurrency truth in one shape; None when the scrape is unusable. A proxy
+    error page that answers 200 must never read as active=0 — this value gates
+    benchmarks. Field mapping mirrors config/probe.sh, which owns these runtime
+    shapes in bash; keep the two in step when a runtime changes."""
+    backend = (backend or "").lower()
+    st = {"active": None, "queued": None, "total_slots": None,
+          "vram_used_gib": None, "vram_total_gib": None}
+    if backend == "basalt":
+        if not isinstance(metrics, dict):
+            return None
+        slots = ((metrics.get("live") or {}).get("slots")) or {}
+        if not slots:
+            return None
+        gpu = ((metrics.get("hardware") or {}).get("gpus") or [{}])[0]
+        st.update(
+            active=slots.get("active", 0),
+            queued=slots.get("queue_depth", (metrics.get("live") or {}).get("queued", 0)),
+            total_slots=(props or {}).get("total_slots", slots.get("total")),
+            vram_used_gib=(gpu.get("mem_used") or 0) / 2**30 or None,
+            vram_total_gib=(gpu.get("mem_total") or 0) / 2**30 or None,
+        )
+        return st
+    if not isinstance(metrics, str):
+        return None
+    names = FAMILIES.get(backend, DEFAULT_FAMILY)
+    acc, seen = {"active": 0.0, "queued": 0.0}, False
+    for line in metrics.splitlines():
+        for name, field in ((names[0], "active"), (names[1], "queued")):
+            if line.startswith(name + " ") or line.startswith(name + "{"):
+                try:
+                    acc[field] += float(line.rsplit(None, 1)[1])
+                    seen = True
+                except (IndexError, ValueError):
+                    continue
+    if not seen:
+        return None
+    st["active"], st["queued"] = int(acc["active"]), int(acc["queued"])
+    st["total_slots"] = (props or {}).get("total_slots")
+    return st
+
+def _get_json_or_text(base, path, want_json):
+    try:
+        with urllib.request.urlopen(base.rstrip("/") + path, timeout=3) as resp:
+            body = resp.read()
+    except Exception:
+        return None
+    if want_json:
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            return None
+    return body.decode("utf-8", "replace")
+
+def engine_state(base, backend):
+    """GET /metrics + /props and parse. None on any transport or parse failure."""
+    metrics = _get_json_or_text(base, "/metrics", backend.lower() == "basalt")
+    if metrics is None:
+        return None
+    props = _get_json_or_text(base, "/props", True) or {}
+    return parse_state(metrics, props, backend)
+
+def _load_bench_lanes():
+    """bench-lanes.py owns the streaming lane timer. Its filename has a dash, so
+    it cannot be imported by name — load it from its own directory. If it is
+    missing, say which file to restore; do not silently carry a second copy of
+    the measurement, because then the two tools stop agreeing."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, "bench-lanes.py")
+    if not os.path.exists(path):
+        raise SystemExit(f"need {path} for the lane timer (repo copy of "
+                         f"bench-lanes.py) — restore it and re-run")
+    spec = importlib.util.spec_from_file_location("bench_lanes", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    import inspect
+    n = len(inspect.signature(mod.stream_one).parameters)
+    if n != 7:
+        raise SystemExit(f"{path} stream_one takes {n} args, omabench calls it "
+                         f"with 7 (url, model, session, max_tokens, temperature, "
+                         f"timeout, out) — the live and repo copies have drifted; "
+                         f"reconcile them before measuring")
+    return mod
+
+_stream_one = None
+
+def _lane_timer():
+    """Resolve the lane timer on first use, never at import. `sweep` is the only
+    subcommand that needs bench-lanes.py; loading it at module scope would make
+    `watch`, `report`, `curve` and the entire pure-function test surface die on a
+    missing sibling file, and would make `import omabench` a side effect."""
+    global _stream_one
+    if _stream_one is None:
+        _stream_one = _load_bench_lanes().stream_one
+    return _stream_one
+
+def lane_rate(tokens, decode_span_s):
+    """(tokens-1)/span: the first token is priced by prefill, not decode.
+    bench-lanes.py inlines this; it is a rule, so it is named here."""
+    if not tokens or tokens < 2 or not decode_span_s:
+        return None
+    return (tokens - 1) / decode_span_s
+
+def _sampler(base, backend, out, stop):
+    """Peak concurrency + peak VRAM during a batch. Best effort by design."""
+    while not stop.is_set():
+        st = engine_state(base, backend)
+        if st:
+            out["active"] = max(out.get("active") or 0, st["active"] or 0)
+            out["queue"] = max(out.get("queue") or 0, st["queued"] or 0)
+            out["total_slots"] = st["total_slots"] or out.get("total_slots")
+            if st.get("vram_used_gib"):
+                out["vram_used_gib"] = max(out.get("vram_used_gib") or 0.0,
+                                           st["vram_used_gib"])
+        stop.wait(0.2)
+
+def summarize(requests, lanes, tokens, runs, peak, vram_used_gib):
+    """An empty `peak` means the batch was never sampled, which is NOT the same
+    as 'nothing queued'. Unsampled and queued batches are both recorded and both
+    marked invalid: the number is evidence about the run, not a measurement of
+    concurrency."""
+    rates = [r["tok_s"] for r in requests if r.get("ok") and r.get("tok_s")]
+    ttfts = [r["ttft_s"] for r in requests
+             if r.get("ok") and r.get("ttft_s") is not None]
+    ok = sum(1 for r in requests if r.get("ok"))
+    invalid = []
+    if not peak:
+        invalid.append("no /metrics sampling — concurrency unverified")
+    else:
+        if peak.get("queue"):
+            invalid.append(f"queue peaked at {peak['queue']} — the engine served "
+                           f"fewer lanes at once than were asked for")
+        act = peak.get("active")
+        if lanes and act is not None and act < lanes:
+            invalid.append(f"peak active {act} < lanes {lanes}")
+    return {
+        "ts": int(time.time()), "kind": "sweep", "lanes": lanes,
+        "tokens_per_lane": tokens, "runs": runs,
+        "lane_med": statistics.median(rates) if rates else None,
+        "lane_min": min(rates) if rates else None,
+        "lane_max": max(rates) if rates else None,
+        "cumulative": sum(rates) if rates else None,
+        "ttft_med": statistics.median(ttfts) if ttfts else None,
+        "wall_s": max((r.get("total_s") or 0) for r in requests) if requests else None,
+        "tokens": sum(r.get("tokens") or 0 for r in requests),
+        "ok": ok, "failed": len(requests) - ok,
+        "peak_active": (peak or {}).get("active"),
+        "peak_queue": (peak or {}).get("queue"),
+        "engine_slots": (peak or {}).get("total_slots"),
+        "vram_used_gib": vram_used_gib,
+        "valid": not invalid,
+        "note": "; ".join(invalid) or None,
+        "requests": requests,
+    }
+
+def run_batch(base, model, backend, lanes, tokens, temperature, timeout,
+              with_metrics=True):
+    """Fire `lanes` streaming requests at once and time every lane."""
+    results = [dict(lane=i + 1) for i in range(lanes)]
+    stamp = int(time.time() * 1000)
+    stop = threading.Event()
+    peak = {}
+    sampler = None
+    if with_metrics:
+        sampler = threading.Thread(target=_sampler, args=(base, backend, peak, stop),
+                                   daemon=True)
+        sampler.start()
+    wall0 = time.perf_counter()
+    threads = [threading.Thread(
+        target=_lane_timer(),
+        args=(base, model, f"prof-{stamp}-{i}", tokens, temperature, timeout,
+              results[i]),
+        daemon=True) for i in range(lanes)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    wall = time.perf_counter() - wall0
+    stop.set()
+    if sampler:
+        sampler.join(timeout=3)
+    s = summarize(results, lanes, tokens, 1, peak, peak.get("vram_used_gib"))
+    s["wall_s"] = wall
+    return s
+
+_LOOPBACK = ("0100007F",                            # v4 127.0.0.1
+             "0000000000000000000000000100007F",    # v6 ::ffff:127.0.0.1
+             "00000000000000000000000000000000")    # v6 ::
+
+def door_connections(proc_net_tcp_body=None, port=6969):
+    """Established connections to the LLM door that are not loopback. The queue
+    gateway keeps a pooled loopback keep-alive to the engine even at idle, so
+    loopback peers are ignored; a non-loopback peer means someone's turn is live."""
+    if proc_net_tcp_body is None:
+        body = ""
+        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(path) as fh:
+                    body += fh.read()
+            except OSError:
+                pass
+        proc_net_tcp_body = body
+    want = f":{port:04X}"
+    n = 0
+    for line in proc_net_tcp_body.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or parts[3] != "01":              # ESTABLISHED only
+            continue
+        local, peer = parts[1].upper(), parts[2].upper()
+        if not local.endswith(want):
+            continue
+        if peer.startswith(_LOOPBACK):
+            continue
+        n += 1
+    return n
+
+def wait_idle(base, backend, wait=60.0, settle=2.0, port=None):
+    """Gate every measurement. Returns (ok, reason)."""
+    if port is None:
+        port = int(base.rsplit(":", 1)[-1].split("/")[0])
+    deadline = time.time() + wait
+    clear_since = None
+    while True:
+        st = engine_state(base, backend)
+        conns = door_connections(port=port)
+        if st is None:
+            return False, "engine not answering /metrics"
+        if st["active"] == 0 and st["queued"] == 0 and conns == 0:
+            if clear_since is None:
+                clear_since = time.time()
+            if time.time() - clear_since >= settle:
+                return True, "idle"
+        else:
+            clear_since = None
+        if time.time() >= deadline:
+            return False, (f"still busy after {wait:.0f}s (active={st['active']} "
+                           f"queued={st['queued']} door_conns={conns})")
+        time.sleep(0.5)
+
+def ladder(spec, slots):
+    """Lane counts to measure. Default 1..booted slots: past the slot count you
+    are measuring the queue, not concurrency — which is still worth plotting,
+    so an explicit --lanes beyond it is allowed and the result is marked."""
+    if spec is None:
+        return list(range(1, max(int(slots or 1), 1) + 1))
+    # argparse hands us a string; callers and tests hand us a list. Coercing a
+    # list with str() produced "[1, 2, 8]" and int("[1") raised ValueError.
+    items = spec if isinstance(spec, (list, tuple)) else str(spec).split(",")
+    vals = [int(x) for x in items if str(x).strip()]
+    if slots and vals and max(vals) > int(slots):
+        print(f"  note: {[v for v in vals if v > int(slots)]} exceed the booted "
+              f"slots={slots}; those points measure the queue and are marked invalid")
+    return vals
+
+def knee(curve, min_ratio=0.5):
+    """Largest lane count whose per-lane speed is at or above `min_ratio` of the
+    solo lane — where adding a lane stops paying for itself in per-token
+    latency. Accepts a raw curve or an avg_curve blend; filtering on
+    kind == "sweep" alone would return None for every blended input. Advisory
+    only, and derived only from lanes that have a solo reference — with no lane
+    1 measured, there is nothing to measure a ratio against and this returns
+    None rather than guessing."""
+    sweep = [c for c in curve if c.get("kind") in ("sweep", "avg")
+             and c.get("valid", True) and c.get("lane_med")]
+    solo = next((c["lane_med"] for c in sweep if c["lanes"] == 1), None)
+    if not solo:
+        return None
+    return max(c["lanes"] for c in sweep if c["lane_med"] >= solo * min_ratio)
+
+def cmd_sweep(args):
+    sh = shape()
+    if sh["backend"] not in SUPPORTED:
+        print(f"refusing: backend {sh['backend']!r} is not supported yet "
+              f"(basalt and llama.cpp-family only). The server was not touched.")
+        return 2
+    st = engine_state(args.url, sh["backend"])
+    if st is None:
+        print(f"engine at {args.url} is not answering — nothing measured")
+        return 1
+    slots = st.get("total_slots") or sh.get("parallel")
+    print(f"target {args.url}  model {sh['name']}  backend {sh['backend']}  "
+          f"booted slots {slots}")
+    prof = load_profile(sh, slots=slots)
+    print(f"profile {profile_path(sh, slots)}")
+
+    for lanes in ladder(args.lanes, slots):
+        runs = []
+        for run_i in range(args.runs):
+            ok, why = wait_idle(args.url, sh["backend"], wait=args.wait)
+            if not ok:
+                print(f"  lanes {lanes} run {run_i + 1}: SKIPPED — {why}")
+                continue
+            runs.append(run_batch(args.url, args.model, sh["backend"], lanes,
+                                  args.tokens, args.temperature, args.timeout,
+                                  with_metrics=not args.no_metrics))
+        if not runs:
+            continue
+        point = dict(runs[0])
+        for key in ("lane_med", "lane_min", "lane_max", "cumulative", "ttft_med"):
+            vals = [r[key] for r in runs if r.get(key) is not None]
+            point[key] = statistics.median(vals) if vals else None
+        point["runs"] = len(runs)
+        point["requests"] = None            # keep the profile small
+        prof["curve"].append(point)
+        flag = "" if point["valid"] else "   ← INVALID: " + (point["note"] or "")
+        print(f"  lanes {lanes:>2}  per-lane {point['lane_med'] or 0:6.1f} tok/s  "
+              f"cumulative {point['cumulative'] or 0:7.1f}  "
+              f"ttft {point['ttft_med'] or 0:.2f}s"
+              f"{flag}")
+        # Design revision decision 1: no VRAM column. The value is still stored
+        # on the point (free from /metrics, useful in the JSON months later);
+        # printing GiB per lane invites a per-slot derivation this tool refuses
+        # to make, and the recommendation no longer uses memory at all.
+        save_profile(prof, sh, slots=slots)
+        # Export after EVERY completed lane, not only at the end, so the Panel
+        # chart grows lane by lane while you watch a sweep run. Cheap (one
+        # tmp+rename) and the widget's 2s poll picks it up mid-sweep.
+        try:
+            blended = avg_curve(prof["curve"])
+            export_curve(sh.get("name"), blended, knee(blended, args.min_ratio))
+        except OSError as exc:
+            print(f"    note: curve export failed ({exc}) — sweep continues; "
+                  f"run `omabench.py curve --refresh` later")
+
+    blended = avg_curve(prof["curve"])
+    kn = knee(blended, args.min_ratio)
+    if kn:
+        print(f"\nmeasured knee: lanes ≤{kn} keep per-lane speed ≥{args.min_ratio:.0%} "
+              f"of solo (advisory; boot shape is yours to choose)")
+    else:
+        # Silence here is a dead end: the reader has a table and no advice, and
+        # cannot tell "too few points" from "knee is at lane 1".
+        print("\nno knee yet — too few valid points to advise; rerun with "
+              f"--lanes 1,{slots} on an idle engine")
+    print("next: omabench.py report")
+    return 0
+
+def avg_curve(curve):
+    """ONE curve per lane, blending measured points with passive observations in
+    proportion to how many samples each carries. Both sources feed the average
+    curve, and the average curve is the only thing the SVG, the Panel and the
+    knee are drawn from.
+
+    Blending does NOT launder weak data. A lane whose only measured batch hit
+    the queue stays invalid. A lane no sweep ever reached is marked
+    measured=False, and its cumulative is labelled derived, because
+    lane_med * lanes is arithmetic and not a measurement."""
+    by_lane = {}
+    for p in curve or []:
+        lanes = p.get("lanes")
+        if not lanes:
+            continue
+        try:
+            lane_med = float(p.get("lane_med") or 0)
+        except (TypeError, ValueError):
+            lane_med = 0.0
+        if lane_med <= 0:
+            continue
+        is_passive = p.get("kind") == "passive"
+        w = float(p.get("n") or 1) if is_passive else float(
+            p.get("requests") or p.get("n") or 1)
+        by_lane.setdefault(int(lanes), []).append({
+            "w": max(w, 1.0), "rate": lane_med, "passive": is_passive,
+            "valid": bool(p.get("valid", True)),
+            "cum": p.get("cumulative"), "lanes": int(lanes)})
+    out = []
+    for lanes, pts in sorted(by_lane.items()):
+        tw = sum(x["w"] for x in pts)
+        rate = sum(x["w"] * x["rate"] for x in pts) / tw
+        n_sweep = int(sum(x["w"] for x in pts if not x["passive"]))
+        n_obs = int(sum(x["w"] for x in pts if x["passive"]))
+        measured = any(not x["passive"] for x in pts)
+        valid = (all(x["valid"] for x in pts if not x["passive"])
+                 if n_sweep else True)
+        cums = [(x["w"], x["cum"]) for x in pts if x.get("cum")]
+        derived = not cums
+        cum = ((sum(w * c for w, c in cums) / sum(w for w, _ in cums))
+               if cums else rate * lanes)
+        out.append({"kind": "avg", "lanes": lanes, "lane_med": round(rate, 1),
+                    "cumulative": round(cum, 1), "cumulative_derived": derived,
+                    "n": n_sweep + n_obs, "n_sweep": n_sweep, "n_obs": n_obs,
+                    "measured": measured, "valid": valid})
+    return out
+
+def export_curve(model_name, points, knee_lane=None, curves_dir=None):
+    """Slug-named so the panel can `tail` it without knowing about profiles."""
+    curves_dir = CURVES_DIR if curves_dir is None else curves_dir
+    os.makedirs(curves_dir, exist_ok=True)
+    path = os.path.join(curves_dir, slug(model_name) + ".txt")
+    line = curve_line(model_name, points, knee_lane)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        fh.write(line + "\n")
+    os.replace(tmp, path)
+    return path
+
+REQ_FIELDS = ("id", "slot", "time", "duration_s", "finish", "prompt_tokens",
+              "reused", "output_tokens", "prompt_ms", "decode_tok_s", "ttft_s")
+
+def scrape_requests(base):
+    try:
+        with urllib.request.urlopen(base.rstrip("/") + "/metrics", timeout=3) as resp:
+            return (json.loads(resp.read()) or {}).get("requests") or []
+    except Exception:
+        return []
+
+def prune_captures(keep=None):
+    keep = PASSIVE_KEEP if keep is None else keep
+    if not os.path.isdir(STATE_DIR):
+        return
+    stale = sorted((os.path.join(STATE_DIR, f) for f in os.listdir(STATE_DIR)
+                    if f.startswith("passive-") and f.endswith(".jsonl")),
+                   key=os.path.getmtime, reverse=True)[keep:]
+    for f in stale:
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+
+def watch_once(base, backend, sh, seen, path, first_pass=False):
+    """One passive sample. Seeding the id set is the CALLER's business: the
+    first pass records nothing but ids, or a capture opens by crediting work that
+    finished before it started."""
+    st = engine_state(base, backend)
+    tag = {"engine": sh.get("name"), "shape": sh}
+    with open(path, "a") as fh:
+        if st is None:
+            fh.write(json.dumps({"kind": "miss", "t": time.time(),
+                                 "err": "engine_state", **tag}) + "\n")
+            return 0, 1
+        fh.write(json.dumps({"kind": "sample", "t": time.time(), **tag,
+                             "active": st["active"], "queue": st["queued"],
+                             "total_slots": st["total_slots"],
+                             "vram_used_gib": st.get("vram_used_gib"),
+                             "vram_total_gib": st.get("vram_total_gib")}) + "\n")
+        wrote = 1
+        for r in scrape_requests(base):
+            rid = r.get("id")
+            if not rid or rid in seen:
+                continue
+            seen.add(rid)
+            if first_pass:
+                continue
+            entry = {k: r.get(k) for k in REQ_FIELDS}
+            entry.update(kind="req", t=time.time(),
+                         active_at_scrape=st["active"], **tag)
+            fh.write(json.dumps(entry) + "\n")
+            wrote += 1
+        return wrote, 0
+
+def cmd_watch(args):
+    sh = shape()
+    if sh["backend"] not in SUPPORTED:
+        print(f"passive capture supports basalt and llama.cpp-family; backend is "
+              f"{sh['backend']!r}. Nothing recorded.")
+        return 2
+    os.makedirs(STATE_DIR, exist_ok=True)
+    prune_captures()
+    path = os.path.join(STATE_DIR, time.strftime("passive-%Y%m%d-%H%M%S.jsonl"))
+    seen, lines, misses = set(), 0, 0
+    t_start = time.time()
+    print(f"passive capture {args.minutes:.0f} min from {args.url} → {path}  "
+          f"(model {sh['name']}) — no load generated")
+    while time.time() < t_start + args.minutes * 60:
+        w, m = watch_once(args.url, sh["backend"], sh, seen, path,
+                          first_pass=not seen)
+        lines += w
+        misses += m
+        if not args.quiet:
+            print(f"  {int(time.time() - t_start)}s: lines={lines} "
+                  f"ids={len(seen)} misses={misses}", flush=True)
+        time.sleep(args.interval)
+    print(f"captured {lines} lines, {misses} misses → {path}")
+    return 0
+
+def est_concurrency(req, reqs):
+    """1 + how many other requests cover this one's midpoint. Derived from one
+    capture's own request spans; undercounts traffic outside the file, which is
+    why these points are labelled observed and never drive a recommendation."""
+    if req.get("start") is None:
+        return None          # no usable timestamp is not evidence of concurrency
+    mid = req["start"] + (req.get("duration_s") or 0) / 2
+    return sum(1 for r in reqs
+               if r.get("start") is not None
+               and r["start"] <= mid <= r["start"] + (r.get("duration_s") or 0))
+
+def observed_curve(reqs, min_n=3):
+    buckets = {}
+    for r in reqs:
+        rate = r.get("decode_tok_s")
+        if not rate or not r.get("duration_s"):
+            continue
+        buckets.setdefault(est_concurrency(r, reqs), []).append(rate)
+    return [{"kind": "passive", "lanes": c, "lane_med": statistics.median(v),
+             "n": len(v)} for c, v in sorted(buckets.items()) if len(v) >= min_n]
+
+def observations_by_file(reqs_by_file, min_n=3):
+    return [dict(o, source=src)
+            for src, reqs in sorted(reqs_by_file.items())
+            for o in observed_curve(reqs, min_n=min_n)]
+
+def merge_curve(sweep_points, observed_points):
+    """Measured points and observations coexist permanently. An observation never
+    replaces a measured point and is never dropped for landing on a lane the
+    sweep already touched — real traffic at a measured lane is the comparison
+    worth seeing."""
+    out = [dict(p, kind=p.get("kind", "sweep")) for p in sweep_points]
+    out += [dict(o, kind="passive") for o in observed_points]
+    return sorted(out, key=lambda p: (p.get("lanes") or 0))
+
+def load_passive(model_name=None):
+    """{source: [request, …]} from the new and the legacy capture dirs. Legacy
+    lines carry no model tag, so they are attributed to the currently-served
+    model and marked — an assumption a reader can dispute."""
+    out = {}
+    for root, legacy in ((STATE_DIR, False), (LEGACY_SESSIONS, True)):
+        if not os.path.isdir(root):
+            continue
+        for fn in sorted(os.listdir(root)):
+            if not fn.endswith(".jsonl"):
+                continue
+            if not (fn.startswith("passive-")
+                    or (legacy and fn.startswith("watch-"))):
+                continue
+            reqs, file_engine = [], None
+            with open(os.path.join(root, fn)) as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if rec.get("engine"):
+                        file_engine = rec["engine"]
+                    if rec.get("kind") != "req":
+                        continue
+                    if legacy:
+                        rec = dict(rec, legacy=True)
+                        if file_engine and model_name and file_engine != model_name:
+                            continue
+                    elif model_name and rec.get("engine") not in (None, model_name):
+                        continue
+                    # Explicit None test, not `or`: a capture whose clock
+                    # reads 0.0 (relative-time fixtures, a log started at t=0)
+                    # is legitimate, and `rec.get("time") or rec.get("t")`
+                    # silently turns that 0.0 into None.
+                    t = rec.get("time")
+                    if t is None:
+                        t = rec.get("t")
+                    reqs.append({**rec, "start": t})
+            if reqs:
+                out[fn] = reqs
+    return out
+
+SVG_W, SVG_H = 900, 420
+
+PAD_L, PAD_R, PAD_T, PAD_B = 62, 18, 60, 52
+
+TEAL, AMBER, GREY, RED = "#2a9d8f", "#e9930c", "#8b93a1", "#c94f4f"
+
+def _t(s):
+    return xml.sax.saxutils.escape(str(s))
+
+def render_svg(curve, knee_lane=None, title=""):
+    """Per-lane vs cumulative decode speed as concurrency rises. Callers pass
+    avg_curve(...) output, so the solid series IS the blend of measured and
+    observed data; a raw curve is also accepted, in which case hollow grey marks
+    observations separately. Hollow red diamond = a point that queued, kept
+    visible but outside the axis scale. No xmlns: it renders identically and it
+    keeps tag-name assertions meaningful."""
+    pts = [p for p in curve if p.get("lanes")]
+    # Accept a raw two-kind curve OR a blended avg_curve list. Hardcoding
+    # kind == "sweep" here is the trap: a blended curve would render as
+    # 'no data — run sweep' over a curve that plainly has data.
+    SOLID = ("sweep", "avg")
+    measured = [p for p in pts if p.get("kind") in SOLID and p.get("valid", True)]
+    invalid = [p for p in pts if p.get("kind") in SOLID and not p.get("valid", True)]
+    observed = [p for p in pts if p.get("kind") == "passive"]
+    parts = [f'<svg width="{SVG_W}" height="{SVG_H}" viewBox="0 0 {SVG_W} {SVG_H}">']
+    parts.append(f'<rect width="{SVG_W}" height="{SVG_H}" fill="#10141a"/>')
+    parts.append(f'<text x="{PAD_L}" y="22" fill="#e8ecf3" font-size="15" '
+                 f'font-weight="600">{_t(title)} — decode speed vs concurrency'
+                 f'</text>')
+    if not measured and not observed:
+        parts.append(f'<text x="{SVG_W//2 - 60}" y="{SVG_H//2}" fill="{GREY}" '
+                     f'font-size="14">no data — run sweep</text>')
+        parts.append("</svg>")
+        return "".join(parts)
+
+    xs = [p["lanes"] for p in pts]
+    ys = [v for p in measured for v in (p.get("lane_med"), p.get("cumulative")) if v]
+    ys += [p["lane_med"] for p in observed if p.get("lane_med")]
+    x_min, x_max = 1, max(xs)
+    y_max = max(ys) * 1.1
+
+    def sx(lanes):
+        return PAD_L + (lanes - x_min) / max(x_max - x_min, 1) * (SVG_W - PAD_L - PAD_R)
+
+    def sy(val):
+        return SVG_H - PAD_B - val / max(y_max, 1e-9) * (SVG_H - PAD_T - PAD_B)
+
+    for v in (y_max * i / 4 for i in range(5)):
+        y = sy(v)
+        parts.append(f'<line x1="{PAD_L}" y1="{y:.1f}" x2="{SVG_W-PAD_R}" y2="{y:.1f}" '
+                     f'stroke="#242c38"/>')
+        parts.append(f'<text x="{PAD_L-8}" y="{y+4:.1f}" fill="{GREY}" font-size="11" '
+                     f'text-anchor="end">{v:.0f}</text>')
+    for lanes in sorted(set(xs)):
+        parts.append(f'<text x="{sx(lanes):.1f}" y="{SVG_H-PAD_B+18}" fill="{GREY}" '
+                     f'font-size="11" text-anchor="middle">{lanes}</text>')
+    parts.append(f'<text x="{SVG_W//2}" y="{SVG_H-8}" fill="{GREY}" font-size="11" '
+                 f'text-anchor="middle">concurrent lanes</text>')
+
+    if knee_lane:
+        kx = sx(min(max(knee_lane, x_min), x_max))
+        parts.append(f'<line id="knee" x1="{kx:.1f}" y1="{PAD_T}" x2="{kx:.1f}" '
+                     f'y2="{SVG_H-PAD_B}" stroke="{RED}" stroke-dasharray="5 4"/>')
+        parts.append(f'<text x="{kx+5:.1f}" y="{PAD_T+12}" fill="{RED}" font-size="11">'
+                     f'knee at {knee_lane}</text>')
+
+    for key, color in (("lane_med", TEAL), ("cumulative", AMBER)):
+        vals = [(p["lanes"], p[key]) for p in measured if p.get(key)]
+        if vals:
+            pts_s = " ".join(f"{sx(l):.1f},{sy(v):.1f}" for l, v in sorted(vals))
+            parts.append(f'<polyline points="{pts_s}" fill="none" stroke="{color}" '
+                         f'stroke-width="2"/>')
+        for l, v in vals:
+            parts.append(f'<circle cx="{sx(l):.1f}" cy="{sy(v):.1f}" r="3.5" '
+                         f'fill="{color}"/>')
+    for p in observed:
+        if p.get("lane_med"):
+            parts.append(f'<circle cx="{sx(p["lanes"]):.1f}" '
+                         f'cy="{sy(p["lane_med"]):.1f}" r="5" fill="none" '
+                         f'stroke="{GREY}" stroke-width="1.6"/>')
+    for p in invalid:
+        if p.get("lane_med"):
+            x, y = sx(p["lanes"]), sy(min(p["lane_med"], y_max))
+            parts.append(f'<path d="M{x:.1f} {y-6:.1f} L{x+6:.1f} {y:.1f} '
+                         f'L{x:.1f} {y+6:.1f} L{x-6:.1f} {y:.1f} Z" fill="none" '
+                         f'stroke="{RED}" stroke-width="1.4"/>')
+    # Every legend entry is conditional on its series actually being drawn.
+    # A legend that advertises a series is a claim about the page; when the
+    # curve is an avg_curve blend there are no separate observed points at
+    # all, so an unconditional "real traffic (observed)" entry would be a
+    # permanent lie rather than an occasional one.
+    solid_kind = "avg" if any(p.get("kind") == "avg" for p in measured) else "measured"
+    # Each glyph is the MARK that series actually uses. A line glyph next to a
+    # hollow-diamond series is a small lie the reader has no way to check.
+    # The solid entries are conditional too. An observations-only curve has no
+    # measured points at all, and an unconditional "per lane (measured)" beside
+    # an empty plot is a claim about data that was never rendered.
+    entries = []
+    if measured:
+        entries += [("line", TEAL, "per lane (" + solid_kind + ")"),
+                    ("line", AMBER, "cumulative (" + solid_kind + ")")]
+    if observed:
+        entries.append(("ring", GREY, "real traffic (observed)"))
+    if invalid:
+        entries.append(("diamond", RED, "queued — not concurrency"))
+    # Spacing follows the entry count so 2 entries are not crammed into a
+    # 4-entry grid and 4 entries cannot run off a 900px canvas.
+    step = max(150, min(190, (SVG_W - PAD_L - PAD_R - 40) // max(len(entries), 1)))
+    # Wrapped so a test can count plotted marks without also counting the
+    # legend's own glyphs: without this group, a 5-circle plot reports 6 and a
+    # 1-diamond plot reports 2, which reads like a rendering bug and is not.
+    parts.append('<g id="legend">')
+    for i, (glyph, color, text) in enumerate(entries):
+        x = PAD_L + i * step
+        ly = PAD_T - 16            # second header row, clear of the title row
+        if glyph == "line":
+            parts.append(f'<line x1="{x}" y1="{ly}" x2="{x+22}" y2="{ly}" '
+                         f'stroke="{color}" stroke-width="2"/>')
+        elif glyph == "ring":
+            parts.append(f'<circle cx="{x+11}" cy="{ly}" r="5" fill="none" '
+                         f'stroke="{color}" stroke-width="1.6"/>')
+        else:
+            parts.append(f'<path d="M{x+11:.1f} {ly-6:.1f} L{x+17:.1f} {ly:.1f} '
+                         f'L{x+11:.1f} {ly+6:.1f} L{x+5:.1f} {ly:.1f} Z" fill="none" '
+                         f'stroke="{color}" stroke-width="1.4"/>')
+        parts.append(f'<text x="{x+28}" y="{ly+4}" fill="#c8d0dc" font-size="11">'
+                     f'{_t(text)}</text>')
+    parts.append("</g>")
+    parts.append("</svg>")
+    return "".join(parts)
+
+def combined_curve(sh, slots=None):
+    prof = load_profile(sh, slots=slots)
+    return merge_curve(prof["curve"],
+                       observations_by_file(load_passive(sh.get("name"))))
+
+def cmd_report(args):
+    sh = shape()
+    st = engine_state(args.url, sh["backend"])
+    slots = (st or {}).get("total_slots") or sh.get("parallel")
+    merged = combined_curve(sh, slots)
+    if not merged:
+        print(f"no data for {profile_name(sh, slots)} — run `omabench.py sweep` "
+              f"first, or `watch` to collect real traffic")
+        return 1
+    print(f"{sh['name']}  ·  ctx {sh['max_context']}  ·  booted slots {slots}")
+    print(f"{'lanes':>6} {'per-lane':>10} {'cumulative':>11} {'ttft':>7}  kind")
+    print("-" * 52)
+    for p in merged:
+        cum = p.get("cumulative") or p.get("lane_med") or 0
+        print(f"{p['lanes']:>6} {p.get('lane_med') or 0:>10.1f} {cum:>11.1f} "
+              f"{p.get('ttft_med') or 0:>7.2f}  {p['kind']}"
+              f"{'' if p.get('valid', True) else ' (invalid: ' + (p.get('note') or '') + ')'}")
+    if args.json:
+        print(json.dumps(merged, indent=2))
+        return 0
+    kn = knee(merged, args.min_ratio)
+    if kn:
+        print(f"measured knee: lanes ≤{kn} at ≥{args.min_ratio:.0%} of solo")
+    svg = render_svg(merged, knee_lane=kn, title=sh["name"])
+    out = args.svg or os.path.join(STATE_DIR,
+                                   profile_name(sh, slots).replace(".json", ".svg"))
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w") as fh:
+        fh.write(svg)
+    print(f"\ngraph: {out}")
+    print('display: desktop_preview(action="open", url="<absolute path above>") '
+          '— then LOOK at it; a well-formed XML file is not evidence the '
+          'geometry is right.')
+    return 0
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="omabench",
+                                 description=__doc__.splitlines()[0])
+    ap.add_argument("--url", default="http://127.0.0.1:6969")
+    ap.add_argument("--model", default="ALLMIND")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("sweep", help="incremental concurrency sweep (generates load)")
+    s.add_argument("--lanes", help="default 1..booted slots")
+    s.add_argument("--tokens", type=int, default=256)
+    s.add_argument("--runs", type=int, default=2)
+    s.add_argument("--temperature", type=float, default=0.7)
+    s.add_argument("--timeout", type=float, default=900)
+    s.add_argument("--wait", type=float, default=120, help="seconds to wait for idle")
+    s.add_argument("--min-ratio", type=float, default=0.5)
+    s.add_argument("--no-metrics", action="store_true")
+    s.set_defaults(fn=cmd_sweep)
+
+    w = sub.add_parser("watch", help="passive capture of real traffic (no load)")
+    w.add_argument("--minutes", type=float, default=60)
+    w.add_argument("--interval", type=float, default=15)
+    w.add_argument("--quiet", action="store_true")
+    w.set_defaults(fn=cmd_watch)
+
+    r = sub.add_parser("report", help="merged curve table + SVG")
+    r.add_argument("--svg", help="output path (default alongside the profile)")
+    r.add_argument("--json", action="store_true", help="dump merged points as JSON")
+    r.add_argument("--min-ratio", type=float, default=0.5)
+    r.set_defaults(fn=cmd_report)
+
+    c = sub.add_parser("curve", help="print/refresh the widget's one-line curve")
+    c.add_argument("--refresh", action="store_true",
+                   help="also rewrite the widget's export file")
+    c.add_argument("--min-ratio", type=float, default=0.5)
+    c.set_defaults(fn=cmd_curve)
+
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+CURVES_DIR = os.path.expanduser("~/.config/llama-server/curves")
+
+def curve_line(model_name, points, knee_lane=None, stamp=None):
+    """One-line export the widget tails, mirroring .tps_history so QML parses it
+    without python or JSON:  name|stamp|knee|n_sweep n_obs|lane rate cum[ …]
+    Consumes the BLENDED curve from avg_curve (Design revision decision 3), so
+    one point per lane carrying both sources. Invalid lanes — a measured batch
+    that hit the queue — are excluded; the blend is a view, the profile JSON
+    keeps every raw point."""
+    pts = sorted((p for p in points
+                  if p.get("kind") in ("sweep", "avg") and p.get("valid", True)
+                  and p.get("lanes") and p.get("lane_med")),
+                 key=lambda p: p["lanes"])
+    stamp = int(time.time()) if stamp is None else stamp
+    toks = "|".join("{:d} {:.0f} {:.0f}".format(
+        p["lanes"], p["lane_med"], p.get("cumulative") or p["lane_med"]) for p in pts)
+    n_sweep = sum(int(p.get("n_sweep") or 0) for p in pts)
+    n_obs = sum(int(p.get("n_obs") or 0) for p in pts)
+    return "{}|{}|{}|{} {}|{}".format(model_name or "", stamp,
+                                      knee_lane or "", n_sweep, n_obs, toks)
+
+def cmd_curve(args):
+    sh = shape()
+    st = engine_state(args.url, sh["backend"])
+    slots = (st or {}).get("total_slots") or sh.get("parallel")
+    # combined_curve, not load_profile: the widget's line has to carry the
+    # passive source too, or a model that has only ever served real traffic shows
+    # an empty chart while `report` prints a populated one.
+    blended = avg_curve(combined_curve(sh, slots))
+    kn = knee(blended, args.min_ratio)
+    print(curve_line(sh.get("name"), blended, kn))
+    if args.refresh:
+        print(f"wrote {export_curve(sh.get('name'), blended, kn)}")
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
