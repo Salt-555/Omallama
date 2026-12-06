@@ -87,8 +87,9 @@ another model's traffic.
 Rows tagged to the same model but a different boot (different ctx or booted slot
 count) are kept apart too — same weights, different run, different tok/s per
 lane. Artifacts stay per-model the same way: `curve` writes
-`~/.config/llama-server/curves/<slug>.txt`, which is the file the panel `tail`s,
-and sweep points live in
+`~/.config/llama-server/curves/<slug>.txt`, which is the file the panel `tail`s
+(and refreshes with `curve --refresh` each time the panel opens, so passive
+traffic reaches the card without a timer), and sweep points live in
 `~/.local/state/omallama/profiles/<name>-ctxN-slotsM.json`.
 
 ## The llama.cpp builds

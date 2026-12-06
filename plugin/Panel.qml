@@ -18,7 +18,12 @@ Panel {
   property var hostWidget: null
   readonly property var s: hostWidget || root
 
-  function open() { root.controller.show(); root.loadHistory(); root.loadCurve() }
+  function open() {
+    root.controller.show()
+    root.loadHistory()
+    root.loadCurve()
+    root.refreshCurveExport()
+  }
   function close() { root.controller.hide() }
   function switchPanel(direction) {
     if (root.bar && typeof root.bar.switchPanelFrom === "function")
@@ -97,6 +102,22 @@ Panel {
       curveProc.startedSlug = slug
       curveProc.running = true
     }
+  }
+
+  // ---- curve refresh on open ----------------------------------------------
+  // The curve FILE is only ever rewritten by omabench: `sweep` exports after
+  // each completed lane, and `curve --refresh` rebuilds from the sweep
+  // profiles plus the passive store. The watcher keeps collecting real
+  // traffic around the clock, but nothing regenerates the file until someone
+  // asks, so a model that has only ever served traffic shows "none for this
+  // model yet" while its observations pile up in the JSONL. Refresh on open
+  // instead of on a timer: this panel is the file's only reader, so the
+  // moment it is read is the moment freshness matters. A click pays one
+  // short python parse; a timer would burn the same parse whether or not
+  // anyone is looking at the chart.
+  function refreshCurveExport() {
+    if (curveRefreshProc.running) return
+    curveRefreshProc.running = true
   }
 
   // Age of the curve being shown, for the caption. A card that reads
@@ -2002,6 +2023,36 @@ Panel {
                             // means what is on disk can be older than it looks.
                             stamp: parseInt(f[1] || "0", 10) || 0})
       }
+    }
+  }
+
+  Process {
+    id: curveRefreshProc
+    // `curve --refresh` is read-only against the engine (GET /metrics +
+    // /props) and refuses to blank the file when it has nothing valid to
+    // say, so a failed or refused refresh costs the chart nothing: the
+    // previous line stands and the 2s tail keeps showing it. Stderr carries
+    // the tool's notes (pooled boot shapes, withheld untagged rows); they
+    // go to the console rather than the card, which has one field per
+    // thing it can draw.
+    command: ["python3", s.pluginDir + "/omabench.py", "curve", "--refresh"]
+    stdout: StdioCollector { id: curveRefreshOut; waitForEnd: true }
+    stderr: StdioCollector { id: curveRefreshErr; waitForEnd: true }
+    onExited: function(code) {
+      var err = String((curveRefreshErr.text || "")).trim()
+      if (err !== "") console.log("omallama curve refresh: " + err)
+      if (code !== 0) {
+        // Exit 2 = refusal (backend/name/slots), 3 = nothing valid to ship.
+        // Neither touched the file; say so and leave the chart as it was.
+        console.warn("omallama curve refresh refused (exit " + code + ") — "
+                     + "existing curve file untouched")
+        return
+      }
+      // The file just changed under the tail: re-read it now so the first
+      // paint shows the refreshed curve instead of waiting for the next
+      // 2s tick. loadCurve() re-tails only when no tail is running, which
+      // is the case here — the open() tail finished long ago.
+      root.loadCurve()
     }
   }
 
