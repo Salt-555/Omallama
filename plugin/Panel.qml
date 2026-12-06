@@ -1,7 +1,9 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import QtQuick.Controls
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Dropdown panel for the llama.cpp (port 6969) monitor. Reads live state off
@@ -16,7 +18,7 @@ Panel {
   property var hostWidget: null
   readonly property var s: hostWidget || root
 
-  function open() { root.controller.show(); root.loadHistory() }
+  function open() { root.controller.show(); root.loadHistory(); root.loadCurve() }
   function close() { root.controller.hide() }
   function switchPanel(direction) {
     if (root.bar && typeof root.bar.switchPanelFrom === "function")
@@ -29,9 +31,46 @@ Panel {
   property var tpsHistory: []
   function loadHistory() {
     // Never stack a second tail on top of one still running: a slow disk or a
-    // paused compositor would otherwise queue processes behind the 5 s timer.
+    // paused compositor would otherwise queue processes behind the 2 s timer.
     if (!historyProc.running) historyProc.running = true
   }
+
+  // ---- speed curve for the resident model ---------------------------------
+  // One line per model, exported by omabench sweep to
+  // ~/.config/llama-server/curves/<slug>.txt:  name|stamp|knee|lane rate cum …
+  // Measured valid points only. The file is named by the model, so this reads
+  // the resident model's curve and nothing else; a model nobody has swept
+  // simply has no file, and the slot shows a hint line instead of a wrong curve.
+  property var speedCurve: ({present: false, name: "", knee: 0,
+                              nSweep: 0, nObs: 0, pts: []})
+  property string curveSlugNow: ""
+  function curveSlug(name) {
+    return String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "-")
+           .replace(/^-+|-+$/g, "")
+  }
+  // Value -> pixels from the plot's top edge, so a faster rate sits higher.
+  // v <= 0 (no data for that series) pins to the floor instead of the ceiling,
+  // which is the difference between a flat line and a false "it's on fire".
+  function curveY(v, plotH, peak) {
+    var p = (isFinite(peak) && peak > 0) ? peak : 1
+    if (!isFinite(v) || v <= 0) return plotH - 3
+    return plotH - Math.round(plotH * Math.min(v / p, 1.0))
+  }
+  function loadCurve() {
+    // Same precedence BarWidget uses for the name it displays, so the chart
+    // and the label under it can never describe two different models.
+    var n = s.modelName !== "" ? s.modelName : s.currentModel
+    var slug = root.curveSlug(n)
+    if (slug === "") {
+      root.speedCurve = ({present: false, name: "", knee: 0,
+                          nSweep: 0, nObs: 0, pts: []})
+      return
+    }
+    curveSlugNow = slug
+    if (!curveProc.running) curveProc.running = true
+  }
+
+  property bool curvePreviewWanted: false
 
   // ---- cardmode config (gear icon, bottom-right) ---------------------------
   // Edits ~/.config/llama-server/modes.json, cardmode.service's policy file.
@@ -445,8 +484,154 @@ Panel {
           triggerLabel: s.modelSwitching ? "Switching model…" : "Select model"
           placeholderText: "Type to filter…"
           onChanged: function(path) { if (s.switchModel) s.switchModel(path) }
+          // Emitted by the widget's own trigger hover (Ui/SearchableDropdown.qml:56),
+          // so it fires whether or not the popup ever opens. Sample on entry only:
+          // the 2 s timer keeps it fresh while the pointer parks there.
+          onHovered: function(on) {
+            if (on) root.loadCurve()
+            root.curvePreviewWanted = on
+          }
         }
-        // ---- note line -------------------------------------------------------
+
+        // ---- speed curve tooltip · tok/s vs concurrent lanes --------------
+        // Themed by the same tokens PanelToolTip uses, so [tooltip] in
+        // shell.toml restyles this card too. Chrome is copied rather than
+        // subclassed because PanelToolTip hardcodes contentItem: Text.
+        // Everything is monochrome off root.barForeground, exactly as the rest
+        // of this panel is: the file has zero hardcoded hex colours today and
+        // this adds none. barForeground is theme-derived and animates on
+        // theme change (Ui/Panel.qml:22, plugins/bar/Bar.qml:122,2591).
+        ToolTip {
+          id: speedCurveTip
+          parent: modelDropdown
+          x: 0
+          y: modelDropdown.height + Style.space(2)
+
+          // Hover intent: hold the card open while the pointer is on it, so
+          // reading the drop-off does not require parking on 30px of row.
+          delay: 300
+          timeout: 0
+          padding: Style.spacing.controlPaddingX
+          visible: root.curvePreviewWanted || speedCurveTip.hovered
+
+          property int chartW: Style.space(230)
+
+          background: BorderSurface {
+            color: Commons.Color.tooltip.background
+            borderSpec: Border.localOrSurfaceSpec("tooltip", "border",
+                        Commons.Color.tooltip.border, Commons.Color.tooltip.border,
+                        Style.normalBorderWidth)
+            radius: Style.cornerRadius
+          }
+
+          contentItem: Item {
+            id: speedCurveChart
+            width: speedCurveTip.chartW
+            height: curveCaption.height + Style.space(4) + speedCurveChart.plotH
+
+            // Fixed lane axis. Booted slot counts here are 4 (basalt) and 1-2
+            // (llama.cpp); 12 leaves room for a future boot without the axis
+            // moving under the reader. Points past the axis are dropped by the
+            // delegate's `ok`, never silently compressed into the plot.
+            readonly property int lanesMax: 12
+            readonly property int plotH: 40
+            readonly property real laneStep: (width - 8) / (lanesMax - 1)
+            readonly property real peak: {
+              var m = 1
+              for (var i = 0; i < root.speedCurve.pts.length; i++) {
+                var p = root.speedCurve.pts[i]
+                m = Math.max(m, p.rate, p.cum)
+              }
+              return m
+            }
+
+            Text {
+              id: curveCaption
+              width: parent.width
+              elide: Text.ElideRight
+              // Provenance is printed because the curve is a blend of a gated
+              // sweep and inferred real traffic — a reader is entitled to know
+              // which of the two is carrying a given lane.
+              text: root.speedCurve.present
+                    ? "tok/s per lane · avg of " + root.speedCurve.nSweep + " measured + "
+                      + root.speedCurve.nObs + " observed"
+                      + (root.speedCurve.knee > 0 ? " · knee at " + root.speedCurve.knee : "")
+                    : "speed curve: none for this model yet — run omabench.py sweep"
+              color: Commons.Color.tooltip.text
+              opacity: root.speedCurve.present ? 0.75 : 0.5
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            // NOT a Row. A Row repositions its children and overwrites any x
+            // you set on them, which would pin dots at 1,2,3… instead of their
+            // real lane count. Absolute positioning in a plain Item is the only
+            // way a sparse ladder (lanes 1,4,8) plots at its true lanes.
+            Item {
+              id: curvePlot
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: curveCaption.bottom
+              anchors.topMargin: Style.space(4)   // matches the +Style.space(4) in height
+              height: speedCurveChart.plotH
+
+              Repeater {
+                model: root.speedCurve.pts.length
+                delegate: Item {
+                  id: curvePoint
+                  required property int index
+                  readonly property var pd: index < root.speedCurve.pts.length
+                                            ? root.speedCurve.pts[index] : null
+                  readonly property bool ok: pd !== null && isFinite(pd.lane)
+                                             && pd.lane >= 1 && pd.lane <= speedCurveChart.lanesMax
+                                             && isFinite(pd.rate) && pd.rate > 0
+                  width: 12; height: 12
+                  visible: ok
+                  // No anchors on this item: x/y are assigned directly, and an
+                  // item with anchors whose x/y bind to something else is a Qt
+                  // runtime error, not a warning you can ignore.
+                  x: Math.round(4 + speedCurveChart.laneStep * ((ok ? pd.lane : 1) - 1) - width / 2)
+                  y: root.curveY(ok ? pd.rate : 0, curvePlot.height,
+                                 speedCurveChart.peak) - height / 2
+
+                  // per-lane tok/s — the number that pays your latency bill.
+                  // Dimmed past the knee, so "stop here" is visible without a
+                  // second caption.
+                  Rectangle {
+                    anchors.centerIn: parent
+                    width: 7; height: 7; radius: 3.5
+                    color: root.barForeground
+                    opacity: (root.speedCurve.knee > 0 && curvePoint.ok
+                              && curvePoint.pd.lane > root.speedCurve.knee) ? 0.4 : 0.95
+                  }
+
+                  // cumulative tok/s — the ceiling the card is actually at.
+                  // anchors.centerIn + verticalCenterOffset. The offset is a
+                  // pure difference of two scaled values, so the peak/plotH
+                  // terms of the dot's own y cancel out:
+                  //   yCum - yRate = plotH*(rate-peak)/peak - plotH*(cum-peak)/peak
+                  // Never "simplify" this back to a direct y: the dot above
+                  // already anchors to centerIn, and a direct y on an anchored
+                  // item is the bug class Qt refuses to render.
+                  Rectangle {
+                    visible: curvePoint.ok && curvePoint.pd.cum > curvePoint.pd.rate * 1.02
+                    anchors.centerIn: parent
+                    anchors.verticalCenterOffset: Math.round(
+                        curvePlot.height * (curvePoint.ok
+                            ? (curvePoint.pd.rate - curvePoint.pd.cum)
+                              / speedCurveChart.peak : 0))
+                    width: 11; height: 11; radius: 5.5
+                    color: "transparent"
+                    border.width: 1
+                    border.color: root.barForeground
+                    opacity: 0.45
+                  }
+                }
+              }
+            }
+          }
+        }
+        // ---- note line -------------------------------------------------------        // ---- note line -------------------------------------------------------
         // ONE slot, priority-ordered: dead server > cardmode's live WAIT >
         // control-op note > model switch > generic control op > cardmode's
         // last note. The old layout gave each of these its own conditional
@@ -923,6 +1108,43 @@ Panel {
     }
   }
 
+  Process {
+    id: curveProc
+    // command is read when running flips to true, and root.curveSlugNow is
+    // assigned immediately before that flip in loadCurve().
+    property string slugArg: root.curveSlugNow
+    command: ["sh", "-c", "tail -n 1 \"$HOME/.config/llama-server/curves/"
+              + slugArg + ".txt\" 2>/dev/null || true"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var line = String(text || "").trim()
+        if (line === "") {
+          root.speedCurve = ({present: false, name: root.curveSlugNow,
+                              knee: 0, nSweep: 0, nObs: 0, pts: []})
+          return
+        }
+        // fields: name | stamp | knee | "n_sweep n_obs" | "lane rate cum" [ | … ]
+        var f = line.split("|")
+        var pts = []
+        for (var i = 4; i < f.length; i++) {
+          var t = f[i].trim().split(/\s+/)
+          if (t.length < 3) continue
+          var ln = parseFloat(t[0]), rt = parseFloat(t[1]), cm = parseFloat(t[2])
+          if (isFinite(ln) && ln > 0 && isFinite(rt) && rt > 0)
+            pts.push({lane: ln, rate: rt, cum: isFinite(cm) && cm > 0 ? cm : rt})
+        }
+        // field 3 is "n_sweep n_obs" (blended-curve provenance); points
+        // begin at field 4.
+        var nc = String(f[3] || "0 0").trim().split(/\s+/)
+        root.speedCurve = ({present: pts.length > 0, name: f[0] || "",
+                            knee: parseInt(f[2] || "0", 10) || 0,
+                            nSweep: parseInt(nc[0] || "0", 10) || 0,
+                            nObs: parseInt(nc[1] || "0", 10) || 0, pts: pts})
+      }
+    }
+  }
+
   // Refresh while the panel is open, so a run finishing behind it appears
   // without closing and reopening. 2s: the client rows' live highlight is
   // only honest if it tracks requests as they start and end.
@@ -937,6 +1159,7 @@ Panel {
     running: root.opened && root.editingFields === 0
     onTriggered: {
       root.loadHistory()
+      root.loadCurve()
       // Limits rows too while the config view is open: the live/direct
       // highlight is only honest if the rows re-sample while you watch.
       if (root.configOpen) root.loadLimits()
