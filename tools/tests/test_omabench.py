@@ -1,19 +1,14 @@
 # Speed-curve tests for tools/omabench.py.
 # The import path is provided by tools/tests/conftest.py.
+import argparse
+import io
 import json
-import math
 import os
-import statistics
 import time
 import xml.etree.ElementTree as ET
 
 import omabench
 import pytest
-import json
-import os
-import time
-import omabench
-import xml.etree.ElementTree as ET
 
 FIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 
@@ -113,18 +108,38 @@ def test_door_connections_catches_a_mapped_ipv4_peer_and_ignores_loopback():
    4: 0100007F:1F90 00000000000000000000000000000000:D 01
 """
     assert omabench.door_connections(body, port=6969) == 2
-    # row 3 is tcp6's ::ffff: form of a LAN client — the old startswith("00000000")
-    # loopback skip swallowed exactly that. Row 4 proves the port is matched as a
-    # field (suffix), not as a substring that can land inside an address.
-    assert omabench.door_connections(body, port=8080) == 0
+    # Row 3 is tcp6's ::ffff: form of a LAN client. It must still be counted:
+    # recognising loopback by the bare ::ffff: prefix would swallow exactly
+    # this row, which is someone else's live turn on the engine.
+    assert omabench.door_connections(body, port=8080) == 1
+    # Row 4's peer is all zeros in an ESTABLISHED row, which the kernel does
+    # not produce. Counting it is the safe direction: an unrecognised peer is
+    # treated as a client, never as "nobody is here".
 
 def test_wait_idle_gives_up_while_the_engine_is_busy(monkeypatch):
     monkeypatch.setattr(omabench, "engine_state",
                         lambda *a, **k: {"active": 2, "queued": 0, "total_slots": 4})
     monkeypatch.setattr(omabench, "door_connections", lambda *a, **k: 0)
     monkeypatch.setattr(time, "sleep", lambda *_: None)
-    ok, why = omabench.wait_idle("http://127.0.0.1:6969", "basalt", wait=0.0)
-    assert ok is False and "active=2" in why
+    # wait=0.0 made this a tautology: the deadline branch fires even for an
+    # IDLE engine, so `ok is False` could not fail. Give the gate real room and
+    # pair it with the idle case below, which is the assertion that carries
+    # information.
+    ok, why = omabench.wait_idle("http://127.0.0.1:6969", "basalt",
+                                 wait=0.5, settle=0.0)
+    assert ok is False, "an engine with 2 active requests must never read idle"
+    assert "active=2" in why
+
+
+def test_wait_idle_opens_for_a_genuinely_idle_engine(monkeypatch):
+    monkeypatch.setattr(omabench, "engine_state",
+                        lambda *a, **k: {"active": 0, "queued": 0,
+                                         "total_slots": 4})
+    monkeypatch.setattr(omabench, "door_connections", lambda *a, **k: 0)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    ok, why = omabench.wait_idle("http://127.0.0.1:6969", "basalt",
+                                 wait=0.5, settle=0.0)
+    assert ok is True, "the gate must not wedge on an idle engine: %s" % why
 
 def test_ladder_defaults_to_one_through_engine_slots():
     assert omabench.ladder(None, 4) == [1, 2, 3, 4]
@@ -164,7 +179,8 @@ def test_watch_seeds_then_records_and_writes_one_file(tmp_path, monkeypatch):
                 {"id": "r2", "time": 110.0, "duration_s": 3.0, "output_tokens": 80,
                  "decode_tok_s": 180.0, "ttft_s": 0.6, "prompt_tokens": 1200,
                  "reused": 0, "slot": 1}])
-    monkeypatch.setattr(omabench, "scrape_requests", lambda base: [next(ids)])
+    monkeypatch.setattr(omabench, "scrape_requests",
+                        lambda base, backend="basalt": [next(ids)])
 
     seen, path = set(), str(tmp_path / "passive-target.jsonl")
     w0, _ = omabench.watch_once("http://x", "basalt", {"name": "M"}, seen, path,
@@ -507,3 +523,338 @@ def _curve_args():
     import argparse
     return argparse.Namespace(url="http://127.0.0.1:1", min_ratio=0.7,
                               refresh=False)
+
+
+# ================= round 1: findings reproduced, then fixed =================
+# Each test here maps to a defect reproduced in scratch/repro_findings.py. The
+# engine is never contacted: everything that could reach the network is stubbed
+# before the code under test can use it.
+
+
+def _no_network(monkeypatch):
+    def trip(*a, **k):
+        raise AssertionError("a measurement path tried to reach the network")
+    monkeypatch.setattr(omabench, "urlopen", trip, raising=False)
+    monkeypatch.setattr(omabench.urllib.request, "urlopen", trip)
+
+
+def _sandbox(monkeypatch, tmp_path):
+    monkeypatch.setattr(omabench, "STATE_DIR", str(tmp_path / "profiles"))
+    monkeypatch.setattr(omabench, "CURVES_DIR", str(tmp_path / "curves"))
+    monkeypatch.setattr(omabench, "LEGACY_SESSIONS", str(tmp_path / "sessions"))
+    monkeypatch.setattr(omabench, "MODEL_JSON", str(tmp_path / "model.json"))
+    return tmp_path
+
+
+# ---- F3: the idle gate fails closed -------------------------------------
+
+def test_partial_prometheus_scrape_is_not_idle():
+    st = omabench.parse_state("llamacpp:requests_processing 0\n", {}, "llama")
+    assert st is None, ("a scrape carrying the running gauge but not the queue "
+                        "gauge must be unusable, not 'queue empty': %r" % (st,))
+
+
+def test_basalt_payload_with_a_missing_active_key_is_not_idle():
+    st = omabench.parse_state({"live": {"slots": {"total": 4, "running": 3}}},
+                              {}, "basalt")
+    assert st is None, ("a renamed or absent active key must never read as "
+                        "active=0 on an engine with 3 running: %r" % (st,))
+
+
+def test_complete_scrapes_still_parse():
+    st = omabench.parse_state("llamacpp:requests_processing 0\n"
+                              "llamacpp:requests_deferred 0\n", {}, "llama")
+    assert st is not None and st["active"] == 0 and st["queued"] == 0
+    st = omabench.parse_state({"live": {"slots": {"total": 4, "active": 0,
+                                                  "queue_depth": 0}}},
+                              {"total_slots": 4}, "basalt")
+    assert st is not None and st["active"] == 0 and st["queued"] == 0
+
+
+# ---- F9: loopback recognition, against real sockets ---------------------
+
+def test_real_loopback_sockets_are_not_clients():
+    import socket
+    srv = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    srv.bind(("::1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+    cli = socket.create_connection(("::1", port), timeout=2)
+    conn = srv.accept()[0]
+    try:
+        assert omabench.door_connections(port=port) == 0, (
+            "a live ::1 connection was counted as a non-loopback client, which "
+            "would wedge every sweep behind a gate that can never open")
+    finally:
+        cli.close()
+        conn.close()
+        srv.close()
+
+
+# ---- F1: validity is a claim about every batch in the point -------------
+
+def test_a_queued_later_run_invalidates_the_whole_point(monkeypatch, tmp_path):
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    saved = {}
+    monkeypatch.setattr(omabench, "shape",
+                        lambda *a, **k: {"name": "M", "backend": "basalt",
+                                         "model": "m", "parallel": 4,
+                                         "max_context": 100, "ctx": 100})
+    monkeypatch.setattr(omabench, "engine_state",
+                        lambda *a, **k: {"total_slots": 4})
+    monkeypatch.setattr(omabench, "wait_idle", lambda *a, **k: (True, "idle"))
+    runs = [
+        # Faithful to summarize()'s output, which carries lanes/tokens_per_lane.
+        {"lanes": 2, "tokens_per_lane": 8, "kind": "sweep",
+         "lane_med": 400.0, "lane_min": 400.0, "lane_max": 400.0,
+         "cumulative": 400.0, "ttft_med": 0.3, "valid": True, "note": None,
+         "peak_active": 2, "peak_queue": 0, "ok": 2, "failed": 0, "ts": 1},
+        {"lanes": 2, "tokens_per_lane": 8, "kind": "sweep",
+         "lane_med": 120.0, "lane_min": 120.0, "lane_max": 120.0,
+         "cumulative": 120.0, "ttft_med": 0.9, "valid": False,
+         "note": "queue peaked at 3", "peak_active": 2, "peak_queue": 3,
+         "ok": 2, "failed": 0, "ts": 2},
+    ]
+    it = iter(runs)
+    monkeypatch.setattr(omabench, "run_batch", lambda *a, **k: next(it))
+    monkeypatch.setattr(omabench, "save_profile",
+                        lambda prof, *a, **k: saved.update(prof) or "p")
+    monkeypatch.setattr(omabench, "export_curve", lambda *a, **k: "x")
+    rc = omabench.cmd_sweep(argparse.Namespace(
+        url="http://127.0.0.1:9", model="m", lanes="2", runs=2, tokens=8,
+        temperature=0.0, timeout=5, wait=1, no_metrics=True, min_ratio=0.7))
+    pts = [p for p in saved["curve"] if p.get("lanes") == 2]
+    assert len(pts) == 1
+    assert pts[0]["valid"] is False, (
+        "a clean first run must not vouch for a run that queued")
+    assert "queue peaked at 3" in (pts[0]["note"] or "")
+    assert pts[0]["peak_queue"] == 3, "peaks must aggregate, not inherit run 1"
+    assert pts[0]["n_samples"] == 4
+    assert pts[0]["lanes"] == 2, "the point must carry the lane count it measured"
+    assert rc == 0
+
+
+def test_a_point_always_carries_its_lane_count(monkeypatch, tmp_path):
+    # A run summary that lacks `lanes` used to produce a lane-less point, which
+    # save_profile sorts as lane 0 and the axis cannot place.
+    monkeypatch.setattr(omabench, "shape",
+                        lambda *a, **k: {"name": "M", "backend": "basalt",
+                                         "model": "m", "parallel": 4,
+                                         "max_context": 100, "ctx": 100})
+    monkeypatch.setattr(omabench, "engine_state",
+                        lambda *a, **k: {"total_slots": 4})
+    monkeypatch.setattr(omabench, "wait_idle", lambda *a, **k: (True, "idle"))
+    monkeypatch.setattr(omabench, "STATE_DIR", str(tmp_path / "profiles"))
+    monkeypatch.setattr(omabench, "CURVES_DIR", str(tmp_path / "curves"))
+    monkeypatch.setattr(omabench, "run_batch",
+                        lambda *a, **k: {"lane_med": 100.0, "lane_min": 100.0,
+                                         "lane_max": 100.0, "cumulative": 100.0,
+                                         "ttft_med": 0.2, "valid": True,
+                                         "note": None, "peak_active": 1,
+                                         "peak_queue": 0, "ok": 1, "failed": 0,
+                                         "ts": 1})
+    monkeypatch.setattr(omabench, "export_curve", lambda *a, **k: "x")
+    omabench.cmd_sweep(argparse.Namespace(
+        url="http://127.0.0.1:9", model="m", lanes="3", runs=1, tokens=8,
+        temperature=0.0, timeout=5, wait=1, no_metrics=True, min_ratio=0.7))
+    prof = omabench.load_profile(omabench.shape(), slots=4)
+    assert [p["lanes"] for p in prof["curve"]] == [3], (
+        "sweep wrote a point whose lane count is %r; it would sort as lane 0"
+        % [p.get("lanes") for p in prof["curve"]])
+
+
+def test_knee_and_export_ignore_a_laundered_point():
+    pts = [{"kind": "sweep", "lanes": 1, "lane_med": 500.0,
+            "cumulative": 500.0, "valid": True, "n_samples": 1},
+           {"kind": "sweep", "lanes": 2, "lane_med": 120.0,
+            "cumulative": 240.0, "valid": False, "n_samples": 1}]
+    assert omabench.knee(pts, 0.7) == 1
+    assert "|2 " not in omabench.curve_line("M", omabench.avg_curve(pts), 1,
+                                            stamp=0), (
+        "an invalid lane must not reach the widget's line")
+
+
+# ---- F2: the blend weights by sample count ------------------------------
+
+def test_four_sweep_runs_outrank_three_observations():
+    pts = [{"kind": "sweep", "lanes": 2, "lane_med": 400.0, "cumulative": 800.0,
+            "valid": True, "n_samples": 4},
+           {"kind": "passive", "lanes": 2, "lane_med": 200.0, "n": 3}]
+    out = omabench.avg_curve(pts)
+    assert len(out) == 1
+    expect_weighted = round((400.0 * 4 + 200.0 * 3) / 7, 1)
+    assert abs(out[0]["lane_med"] - expect_weighted) < 0.01, (
+        "sweep evidence must carry its sample count, not a flat 1.0")
+    assert out[0]["n_sweep"] == 4 and out[0]["n_obs"] == 3
+    assert out[0]["measured"] is True
+
+
+def test_a_list_valued_weight_cannot_crash_the_blend():
+    # The old weight term read `requests`, which cmd_sweep nulls deliberately
+    # and which would have raised float(list) had it ever held the list.
+    pts = [{"kind": "sweep", "lanes": 1, "lane_med": 300.0, "cumulative": 300.0,
+            "valid": True, "requests": [{"ok": True}]}]
+    out = omabench.avg_curve(pts)
+    assert out and out[0]["lane_med"] == 300.0
+
+
+# ---- F4: report knees on the blend, and never goes silent ---------------
+
+def _report_env(monkeypatch, tmp_path, merged):
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    monkeypatch.setattr(omabench, "shape",
+                        lambda *a, **k: {"name": "M", "backend": "basalt",
+                                         "model": "m", "parallel": 4,
+                                         "max_context": 100, "ctx": 100})
+    monkeypatch.setattr(omabench, "engine_state",
+                        lambda *a, **k: {"total_slots": 4})
+    monkeypatch.setattr(omabench, "combined_curve", lambda *a, **k: merged)
+    return merged
+
+
+MERGED = [
+    {"kind": "sweep", "lanes": 1, "lane_med": 500.0, "cumulative": 500.0,
+     "valid": True},
+    {"kind": "sweep", "lanes": 2, "lane_med": 400.0, "cumulative": 800.0,
+     "valid": True},
+    {"kind": "passive", "lanes": 2, "lane_med": 100.0, "n": 4},
+]
+
+
+def test_report_knee_matches_the_blended_knee(monkeypatch, tmp_path, capsys):
+    _report_env(monkeypatch, tmp_path, [dict(p) for p in MERGED])
+    rc = omabench.cmd_report(argparse.Namespace(
+        url="http://127.0.0.1:9", min_ratio=0.7, json=False,
+        svg=str(tmp_path / "g.svg")))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "knee: lanes ≤1" in out, (
+        "report published a knee that is not the blended knee; the table, the "
+        "graph marker and the widget must agree")
+    assert omabench.knee(omabench.avg_curve([dict(p) for p in MERGED]),
+                         0.7) == 1
+
+
+def test_report_says_so_when_there_is_no_knee(monkeypatch, tmp_path, capsys):
+    _report_env(monkeypatch, tmp_path,
+                [{"kind": "sweep", "lanes": 3, "lane_med": 100.0,
+                  "cumulative": 300.0, "valid": True}])
+    rc = omabench.cmd_report(argparse.Namespace(
+        url="http://127.0.0.1:9", min_ratio=0.7, json=False,
+        svg=str(tmp_path / "g.svg")))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "no knee yet" in out, ("silence reads exactly like 'the knee is at "
+                                  "lane 1' to whoever is reading this")
+
+
+# ---- F5: no request ring means no capture, said out loud ----------------
+
+def test_scrape_requests_refuses_a_backend_without_a_ring():
+    import pytest
+    with pytest.raises(RuntimeError):
+        omabench.scrape_requests("http://127.0.0.1:9", "llama")
+
+
+def test_watch_refuses_a_backend_without_a_ring(monkeypatch, tmp_path, capsys):
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    monkeypatch.setattr(omabench, "shape",
+                        lambda *a, **k: {"name": "M", "backend": "llama",
+                                         "model": "m", "parallel": 2})
+    rc = omabench.cmd_watch(argparse.Namespace(
+        url="http://127.0.0.1:9", minutes=0.01, interval=0.01, quiet=True))
+    capsys.readouterr()
+    assert rc == 2
+    assert not os.path.isdir(omabench.STATE_DIR) or not os.listdir(
+        omabench.STATE_DIR), "a refused capture must not leave a file behind"
+
+
+# ---- F6: a corrupt profile is parked, never silently emptied ------------
+
+def test_corrupt_profile_is_parked_and_history_survives(monkeypatch, tmp_path):
+    _sandbox(monkeypatch, tmp_path)
+    sh = {"name": "M", "backend": "basalt", "ctx": 100, "max_context": 100}
+    omabench.save_profile({"curve": [{"kind": "sweep", "lanes": 1,
+                                      "lane_med": 535.0,
+                                      "cumulative": 535.0,
+                                      "valid": True}]}, sh, slots=4)
+    path = omabench.profile_path(sh, slots=4)
+    raw = open(path).read()
+    # A stray byte makes the file unreadable while keeping the bytes worth
+    # recovering; truncating it would destroy them on its own and prove
+    # nothing about the parking behaviour.
+    open(path, "w").write(raw + "\n}\n")
+    prof = omabench.load_profile(sh, slots=4)
+    parked = [f for f in os.listdir(os.path.dirname(path))
+              if ".corrupt-" in f]
+    assert parked, ("a corrupt profile was read as 'no data' in place; the next "
+                    "save would have replaced it and lost 535.0 forever")
+    prof["curve"].append({"kind": "sweep", "lanes": 2, "lane_med": 300.0,
+                          "cumulative": 600.0, "valid": True})
+    omabench.save_profile(prof, sh, slots=4)
+    saved = open(path).read()
+    parked_content = open(os.path.join(os.path.dirname(path),
+                                       parked[0])).read()
+    assert "535" in parked_content, "the parked copy must keep the lost point"
+    assert "535" not in saved
+
+
+# ---- F7/F8: no crash classes left in report -----------------------------
+
+def test_rateless_batch_is_invalid_and_the_svg_still_renders():
+    summ = omabench.summarize([{"ok": False, "tok_s": None, "ttft_s": None}],
+                              lanes=1, tokens=8, runs=1,
+                              peak={"active": 1, "queue": 0,
+                                    "total_slots": 4}, vram_used_gib=None)
+    assert summ["valid"] is False and summ["lane_med"] is None
+    svg = omabench.render_svg([{"kind": "sweep", "lanes": 1, "lane_med": None,
+                                "cumulative": None, "valid": True}], title="t")
+    assert "<svg" in svg
+
+
+def test_requests_without_timestamps_are_dropped_not_bucketed():
+    obs = omabench.observed_curve([{"start": None, "duration_s": 4.0,
+                                    "decode_tok_s": 100.0}
+                                   for _ in range(3)], min_n=1)
+    assert obs == [], "no usable timestamp is not evidence of a lane count"
+    mixed = ([{"start": None, "duration_s": 4.0, "decode_tok_s": 100.0}]
+             + [{"start": 1000.0 + i, "duration_s": 4.0, "decode_tok_s": 100.0}
+                for i in range(3)])
+    out = omabench.observed_curve(mixed, min_n=1)
+    assert all(o["lanes"] is not None for o in out)
+
+
+# ---- F10: curve must never clobber a good widget line -------------------
+
+def test_curve_refuses_to_overwrite_a_good_export(monkeypatch, tmp_path):
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    os.makedirs(omabench.CURVES_DIR, exist_ok=True)
+    good = "M|1700000000|2|4 0|1 535 535|2 349 697"
+    cfile = os.path.join(omabench.CURVES_DIR, "m.txt")
+    io.open(cfile, "w").write(good + "\n")
+    monkeypatch.setattr(omabench, "shape",
+                        lambda *a, **k: {"name": "M", "backend": "basalt",
+                                         "model": "m", "parallel": None,
+                                         "max_context": 100, "ctx": 100})
+    monkeypatch.setattr(omabench, "engine_state", lambda *a, **k: None)
+    monkeypatch.setattr(omabench, "combined_curve", lambda *a, **k: [])
+    rc = omabench.cmd_curve(argparse.Namespace(url="http://127.0.0.1:9",
+                                               min_ratio=0.7, refresh=True))
+    assert io.open(cfile).read().strip() == good, (
+        "an unreadable engine must not be able to blank the widget's curve")
+    assert rc != 0
+
+
+def test_a_pipe_in_a_model_name_cannot_shift_the_fields():
+    line = omabench.curve_line("Bad|Name", [], stamp=7)
+    f = line.split("|")
+    assert len(f) == 5, ("field 0 must not be able to add fields: %r" % line)
+    assert "|" not in f[0] and " " in f[0], f[0]
+    assert f[0] == "Bad Name", f[0]
+    assert f[1] == "7", "the stamp must stay in field 1, not drift into the knee"
+    line = omabench.curve_line("two\nlines", [], stamp=7)
+    assert len(line.split("|")) == 5 and "\n" not in line

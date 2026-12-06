@@ -76,8 +76,23 @@ def load_profile(shape_, slots=None, path=None):
         try:
             with open(path) as fh:
                 prof = json.load(fh)
-        except (OSError, json.JSONDecodeError):
+        except json.JSONDecodeError as exc:
+            # Reading a half-written profile as "no measurements" and then
+            # letting the next save_profile atomically replace it would destroy
+            # measured history without a sound. Park the unreadable file and
+            # start from empty, loudly.
+            parked = "%s.corrupt-%d" % (path, int(time.time()))
+            try:
+                os.replace(path, parked)
+                where = "moved aside to %s" % parked
+            except OSError as move_exc:
+                where = "LEFT IN PLACE, move failed: %s" % move_exc
+            print("profile %s is not readable JSON (%s); %s. Continuing with an "
+                  "empty curve so nothing is credited to a file we cannot read."
+                  % (path, exc, where), file=sys.stderr)
             prof = {}
+        except OSError:
+            prof = {}          # genuinely absent/unreadable file: no data yet
     prof.setdefault("identity", {})
     prof["identity"].update(shape_)
     prof.setdefault("curve", [])
@@ -114,9 +129,15 @@ def parse_state(metrics, props, backend):
         if not slots:
             return None
         gpu = ((metrics.get("hardware") or {}).get("gpus") or [{}])[0]
+        if "active" not in slots:
+            return None    # a renamed key must never be read as active=0
+        queue = slots.get("queue_depth",
+                          (metrics.get("live") or {}).get("queued"))
+        if queue is None:
+            return None    # same for the queue depth: unknown is not empty
         st.update(
-            active=slots.get("active", 0),
-            queued=slots.get("queue_depth", (metrics.get("live") or {}).get("queued", 0)),
+            active=slots["active"],
+            queued=queue,
             total_slots=(props or {}).get("total_slots", slots.get("total")),
             vram_used_gib=(gpu.get("mem_used") or 0) / 2**30 or None,
             vram_total_gib=(gpu.get("mem_total") or 0) / 2**30 or None,
@@ -125,16 +146,20 @@ def parse_state(metrics, props, backend):
     if not isinstance(metrics, str):
         return None
     names = FAMILIES.get(backend, DEFAULT_FAMILY)
-    acc, seen = {"active": 0.0, "queued": 0.0}, False
+    acc = {"active": 0.0, "queued": 0.0}
+    seen = {"active": False, "queued": False}
     for line in metrics.splitlines():
         for name, field in ((names[0], "active"), (names[1], "queued")):
             if line.startswith(name + " ") or line.startswith(name + "{"):
                 try:
                     acc[field] += float(line.rsplit(None, 1)[1])
-                    seen = True
+                    seen[field] = True
                 except (IndexError, ValueError):
                     continue
-    if not seen:
+    # Both counters must actually be present. One flag for two gauges lets a
+    # truncated scrape that carries the running gauge but not the queue gauge
+    # read as "queue empty", which opens the gate on an engine that is queueing.
+    if not (seen["active"] and seen["queued"]):
         return None
     st["active"], st["queued"] = int(acc["active"]), int(acc["queued"])
     st["total_slots"] = (props or {}).get("total_slots")
@@ -155,7 +180,8 @@ def _get_json_or_text(base, path, want_json):
 
 def engine_state(base, backend):
     """GET /metrics + /props and parse. None on any transport or parse failure."""
-    metrics = _get_json_or_text(base, "/metrics", backend.lower() == "basalt")
+    metrics = _get_json_or_text(base, "/metrics",
+                                (backend or "").lower() == "basalt")
     if metrics is None:
         return None
     props = _get_json_or_text(base, "/props", True) or {}
@@ -234,6 +260,8 @@ def summarize(requests, lanes, tokens, runs, peak, vram_used_gib):
         act = peak.get("active")
         if lanes and act is not None and act < lanes:
             invalid.append(f"peak active {act} < lanes {lanes}")
+    if not rates:
+        invalid.append("no lane produced a rate — there is nothing to average")
     return {
         "ts": int(time.time()), "kind": "sweep", "lanes": lanes,
         "tokens_per_lane": tokens, "runs": runs,
@@ -284,9 +312,20 @@ def run_batch(base, model, backend, lanes, tokens, temperature, timeout,
     s["wall_s"] = wall
     return s
 
+# /proc/net/tcp* print a peer as hex words in host byte order, which is not how
+# a person writes an address: ::1 is 00000000000000000000000001000000 and a
+# v4-mapped peer begins 0000000000000000FFFF0000. Verified against a live ::1
+# socketpair in the test suite, because a hand-written hex string proves nothing.
+# /proc/net/tcp* print a peer as four little-endian hex words, which is not how
+# a person writes an address: ::1 is 00000000000000000000000001000000 and
+# ::ffff:127.0.0.1 is 0000000000000000FFFF00000100007F. These are verified
+# against live sockets in the test suite, because a hand-written hex string
+# proves nothing. Matching is startswith(), so each entry must be a FULL
+# address: the bare ::ffff: prefix would cover every IPv4-mapped peer, which
+# includes a real LAN client, and the gate would open on a live turn.
 _LOOPBACK = ("0100007F",                            # v4 127.0.0.1
-             "0000000000000000000000000100007F",    # v6 ::ffff:127.0.0.1
-             "00000000000000000000000000000000")    # v6 ::
+             "00000000000000000000000001000000",    # v6 ::1
+             "0000000000000000FFFF00000100007F")    # v6 ::ffff:127.0.0.1
 
 def door_connections(proc_net_tcp_body=None, port=6969):
     """Established connections to the LLM door that are not loopback. The queue
@@ -368,6 +407,17 @@ def knee(curve, min_ratio=0.5):
         return None
     return max(c["lanes"] for c in sweep if c["lane_med"] >= solo * min_ratio)
 
+def _refuse_unsupported(sh, what):
+    """One gate for all four subcommands. report and curve read the engine too,
+    and a refusal that lives only on the two load paths still lets someone
+    print a table and an SVG for a runtime this tool says it cannot measure."""
+    if (sh.get("backend") or "").lower() not in SUPPORTED:
+        print(f"{what} supports basalt and llama.cpp-family only; backend is "
+              f"{sh['backend']!r}. The server was not touched.")
+        return 2
+    return None
+
+
 def cmd_sweep(args):
     sh = shape()
     if sh["backend"] not in SUPPORTED:
@@ -402,10 +452,29 @@ def cmd_sweep(args):
         if not runs:
             continue
         point = dict(runs[0])
+        # The loop variable is the authority on how many lanes were asked for.
+        # Inheriting it from runs[0] meant a summary without the key produced a
+        # lane-less point, which sorts as lane 0 and lands nowhere on the axis.
+        point["lanes"] = lanes
         for key in ("lane_med", "lane_min", "lane_max", "cumulative", "ttft_med"):
             vals = [r[key] for r in runs if r.get(key) is not None]
             point[key] = statistics.median(vals) if vals else None
+        # Validity is a claim about EVERY batch in this point. Taking it from
+        # runs[0] lets a clean first run vouch for a later one that queued, and
+        # the queued batch's depressed rate is already folded into the median
+        # above — which is precisely the laundered point the invalid flag
+        # exists to keep off the axis and out of the knee.
+        point["valid"] = all(r.get("valid", False) for r in runs)
+        notes = sorted({str(r.get("note")) for r in runs if r.get("note")})
+        point["note"] = "; ".join(notes) if notes else None
+        for key in ("peak_active", "peak_queue"):
+            vals = [r.get(key) for r in runs if r.get(key) is not None]
+            point[key] = max(vals) if vals else None
         point["runs"] = len(runs)
+        # How many successful lanes backs this point. avg_curve weights by it,
+        # so four runs of evidence are not outvoted by three passive requests.
+        ok_counts = [r.get("ok") for r in runs if isinstance(r.get("ok"), int)]
+        point["n_samples"] = sum(ok_counts) if ok_counts else len(runs)
         point["requests"] = None            # keep the profile small
         prof["curve"].append(point)
         flag = "" if point["valid"] else "   ← INVALID: " + (point["note"] or "")
@@ -463,8 +532,15 @@ def avg_curve(curve):
         if lane_med <= 0:
             continue
         is_passive = p.get("kind") == "passive"
-        w = float(p.get("n") or 1) if is_passive else float(
-            p.get("requests") or p.get("n") or 1)
+        # Sample count, not point count. The old term read `requests`, which
+        # cmd_sweep deliberately nulls (so every sweep point weighed 1.0) and
+        # which would have raised float(list) if it had ever held the list it
+        # claimed to accept.
+        raw_w = p.get("n_samples") if not is_passive else p.get("n")
+        try:
+            w = float(raw_w or 1)
+        except (TypeError, ValueError):
+            w = 1.0
         by_lane.setdefault(int(lanes), []).append({
             "w": max(w, 1.0), "rate": lane_med, "passive": is_passive,
             "valid": bool(p.get("valid", True)),
@@ -513,12 +589,18 @@ def export_curve(model_name, points, knee_lane=None, curves_dir=None):
 REQ_FIELDS = ("id", "slot", "time", "duration_s", "finish", "prompt_tokens",
               "reused", "output_tokens", "prompt_ms", "decode_tok_s", "ttft_s")
 
-def scrape_requests(base):
-    try:
-        with urllib.request.urlopen(base.rstrip("/") + "/metrics", timeout=3) as resp:
-            return (json.loads(resp.read()) or {}).get("requests") or []
-    except Exception:
-        return []
+def scrape_requests(base, backend="basalt"):
+    """The per-request ring exists only on basalt's JSON /metrics. A
+    llama-family /metrics is Prometheus text with no request list, and parsing
+    it into [] looks exactly like an idle engine: a capture that can never
+    record anything, reporting a healthy zero forever. Refuse instead."""
+    if (backend or "").lower() != "basalt":
+        raise RuntimeError("passive capture needs the basalt request ring; "
+                           "backend %r serves Prometheus text on /metrics"
+                           % (backend,))
+    with urllib.request.urlopen(base.rstrip("/") + "/metrics", timeout=3) as resp:
+        body = json.loads(resp.read())
+    return (body or {}).get("requests") or []
 
 def prune_captures(keep=None):
     keep = PASSIVE_KEEP if keep is None else keep
@@ -550,7 +632,7 @@ def watch_once(base, backend, sh, seen, path, first_pass=False):
                              "vram_used_gib": st.get("vram_used_gib"),
                              "vram_total_gib": st.get("vram_total_gib")}) + "\n")
         wrote = 1
-        for r in scrape_requests(base):
+        for r in scrape_requests(base, backend):
             rid = r.get("id")
             if not rid or rid in seen:
                 continue
@@ -566,9 +648,13 @@ def watch_once(base, backend, sh, seen, path, first_pass=False):
 
 def cmd_watch(args):
     sh = shape()
-    if sh["backend"] not in SUPPORTED:
-        print(f"passive capture supports basalt and llama.cpp-family; backend is "
-              f"{sh['backend']!r}. Nothing recorded.")
+    if (sh["backend"] or "").lower() != "basalt":
+        # Narrower than sweep on purpose: sweep only needs /metrics for the
+        # concurrency gate, which llama.cpp serves in text; capture needs the
+        # per-request ring, which it does not.
+        print(f"passive capture reads the per-request ring from basalt's JSON "
+              f"/metrics, and backend {sh['backend']!r} exposes none. Nothing "
+              f"recorded.")
         return 2
     os.makedirs(STATE_DIR, exist_ok=True)
     prune_captures()
@@ -606,7 +692,10 @@ def observed_curve(reqs, min_n=3):
         rate = r.get("decode_tok_s")
         if not rate or not r.get("duration_s"):
             continue
-        buckets.setdefault(est_concurrency(r, reqs), []).append(rate)
+        lanes = est_concurrency(r, reqs)
+        if lanes is None:
+            continue     # no usable timestamp is not evidence of a lane count
+        buckets.setdefault(lanes, []).append(rate)
     return [{"kind": "passive", "lanes": c, "lane_med": statistics.median(v),
              "n": len(v)} for c, v in sorted(buckets.items()) if len(v) >= min_n]
 
@@ -706,6 +795,11 @@ def render_svg(curve, knee_lane=None, title=""):
     ys = [v for p in measured for v in (p.get("lane_med"), p.get("cumulative")) if v]
     ys += [p["lane_med"] for p in observed if p.get("lane_med")]
     x_min, x_max = 1, max(xs)
+    if not ys:
+        # Every plotted point lacked a rate. Reachable only through a curve that
+        # predates the rateless-is-invalid rule above; render the frame rather
+        # than raising, because report has already printed its table by now.
+        ys = [1.0]
     y_max = max(ys) * 1.1
 
     def sx(lanes):
@@ -805,6 +899,9 @@ def combined_curve(sh, slots=None):
 
 def cmd_report(args):
     sh = shape()
+    stop = _refuse_unsupported(sh, "report")
+    if stop:
+        return stop
     st = engine_state(args.url, sh["backend"])
     slots = (st or {}).get("total_slots") or sh.get("parallel")
     merged = combined_curve(sh, slots)
@@ -823,9 +920,17 @@ def cmd_report(args):
     if args.json:
         print(json.dumps(merged, indent=2))
         return 0
-    kn = knee(merged, args.min_ratio)
+    # The knee comes from the blend, the same curve `curve` exports and the
+    # widget draws, so the table, the graph marker and the widget can never
+    # disagree. The GRAPH still takes the merged curve, because that is what
+    # carries the separate hollow observation marks; blending first would
+    # flatten real traffic into the measured series and lose the distinction.
+    kn = knee(avg_curve(merged), args.min_ratio)
     if kn:
         print(f"measured knee: lanes ≤{kn} at ≥{args.min_ratio:.0%} of solo")
+    else:
+        print("no knee yet — a knee needs a valid lane-1 point and at least one "
+              "higher lane to compare against. The graph is drawn without one.")
     svg = render_svg(merged, knee_lane=kn, title=sh["name"])
     out = args.svg or os.path.join(STATE_DIR,
                                    profile_name(sh, slots).replace(".json", ".svg"))
@@ -895,7 +1000,13 @@ def curve_line(model_name, points, knee_lane=None, stamp=None):
         p["lanes"], p["lane_med"], p.get("cumulative") or p["lane_med"]) for p in pts)
     n_sweep = sum(int(p.get("n_sweep") or 0) for p in pts)
     n_obs = sum(int(p.get("n_obs") or 0) for p in pts)
-    return "{}|{}|{}|{} {}|{}".format(model_name or "", stamp,
+    # Field 0 is the display name and it is not quoted, while "|" is the
+    # field separator the panel splits on. A name carrying a pipe shifts
+    # every later field: the stamp lands in the knee slot and the provenance
+    # counts land in the wrong place. The slug sanitises the filename; this
+    # sanitises the line.
+    safe = str(model_name or "").replace("|", " ").replace("\n", " ").strip()
+    return "{}|{}|{}|{} {}|{}".format(safe, stamp,
                                       knee_lane or "", n_sweep, n_obs, toks)
 
 def cmd_curve(args):
@@ -915,6 +1026,22 @@ def cmd_curve(args):
     kn = knee(blended, args.min_ratio)
     print(curve_line(sh.get("name"), blended, kn))
     if args.refresh:
+        # Two ways to end up with nothing to say, and both used to write an
+        # empty line over the widget's existing curve: an engine that will not
+        # answer, and a slot count that resolves to None (which also points the
+        # profile lookup at a *-slotsNone.json that never existed). The curve
+        # file is a cache the panel reads; blanking it is a visible regression
+        # caused by a read failure.
+        if not blended:
+            print("refusing to touch the widget's curve: this run carries no "
+                  "points (engine unreadable, or nothing measured yet). The "
+                  "existing file is left exactly as it was.", file=sys.stderr)
+            return 1
+        if slots is None:
+            print("refusing to touch the widget's curve: the booted slot count "
+                  "is unknown, so this curve cannot be attributed to a profile.",
+                  file=sys.stderr)
+            return 1
         print(f"wrote {export_curve(sh.get('name'), blended, kn)}")
     return 0
 
