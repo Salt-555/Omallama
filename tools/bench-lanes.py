@@ -26,22 +26,75 @@ import threading
 import time
 import urllib.request
 
-# A prompt that reads like real work but stays cheap to prefill: prefill is
-# measured separately (TTFT), and a long prompt would drown the decode signal.
+# Distinct per-lane topics so multi-lane sweeps exercise realistic MoE expert
+# diversity and never collapse onto a single shared KV prefix cache.
+LANE_TOPICS = (
+    "Explain how a Raft distributed consensus cluster handles leader election, log replication, network partitions, and snapshotting in production storage systems.",
+    "Explain how modern GPU memory hierarchies work, covering HBM bandwidth, L2 residency, warp scheduling, bank conflicts, and KV-cache paging during autoregressive decode.",
+    "Explain how the Rust borrow checker enforces aliasing XOR mutability, non-lexical lifetimes, interior mutability, and zero-cost Send/Sync thread safety.",
+    "Explain how the Linux EEVDF CPU scheduler computes virtual deadlines, lag, time slices, and NUMA load balancing under mixed interactive and batch workloads.",
+    "Explain how an optimizing compiler lowers an AST into SSA form, performs dominance-frontier phi placement, register allocation, and instruction scheduling.",
+    "Explain how a PostgreSQL MVCC storage engine manages tuple visibility, transaction IDs, WAL recovery, vacuuming, and B-tree index page splits.",
+    "Explain how a real-time path tracer builds and traverses a bounding volume hierarchy, performs Russian roulette termination, and denoises Monte Carlo variance.",
+    "Explain how TCP BBR congestion control estimates bottleneck bandwidth and minimum RTT, paces packets, and avoids bufferbloat compared to CUBIC.",
+)
+
+# Unique filler paragraphs (indexed per lane + block) so `--prompt-tokens N`
+# builds a distinct, non-prefix-cached KV context for each lane.
+_CONTEXT_SEEDS = (
+    "Subsystem telemetry snapshot for node {tag} block {i}: scheduler latency stayed near {a} microseconds while page cache hit ratio held at {b} percent across {c} active queues.",
+    "Architecture note for worker {tag} section {i}: ring buffer depth reached {a} entries with DMA transfer width {b} bytes and checksum verification window {c} cycles.",
+    "Trace record for session {tag} frame {i}: memory controller issued {a} read bursts, {b} write-combining flushes, and {c} TLB shootdowns during steady-state execution.",
+    "Design memo for shard {tag} revision {i}: compaction merged {a} immutable segments into level {b} with bloom filter false-positive target {c} per thousand lookups.",
+)
+
 PROMPT = (
-    "Write a technical explanation of how a mixture-of-experts transformer "
-    "routes tokens to experts. Cover the router, top-k selection, load "
-    "balancing, and what happens to expert weights that live outside VRAM. "
-    "Be concrete and continuous: do not use headings, lists, or bullet points, "
+    LANE_TOPICS[0]
+    + " Be concrete and continuous: do not use headings, lists, or bullet points, "
     "and do not stop until you reach the length limit."
 )
 
 
-def stream_one(url, model, session, max_tokens, temperature, timeout, out):
-    """One streaming request. Records first-token time, last-token time, tokens."""
+def build_prompt(lane_idx=0, prompt_tokens=0, salt=""):
+    """Build a lane-distinct prompt sized to roughly `prompt_tokens` tokens.
+    Each lane gets a different topic and unique context blocks so prefix caching
+    cannot collapse lanes 2..N onto lane 1 and MoE routers diverge naturally."""
+    topic = LANE_TOPICS[lane_idx % len(LANE_TOPICS)]
+    tail = (
+        " Be concrete and continuous: do not use headings, lists, or bullet points, "
+        "and do not stop until you reach the length limit."
+    )
+    if not prompt_tokens or prompt_tokens <= 64:
+        if lane_idx == 0 and not salt:
+            return topic + tail
+        return f"[lane {lane_idx + 1} {salt}] {topic}{tail}"
+    # ~1.35 tokens per whitespace-delimited word on English technical prose.
+    target_chars = int(prompt_tokens * 3.8)
+    tag = f"L{lane_idx + 1}-{salt or 'run'}"
+    parts = [f"Context for independent stream {tag}:"]
+    i = 0
+    size = len(parts[0]) + len(topic) + len(tail)
+    while size < target_chars:
+        tpl = _CONTEXT_SEEDS[(lane_idx + i) % len(_CONTEXT_SEEDS)]
+        seg = tpl.format(
+            tag=tag, i=i,
+            a=(lane_idx * 131 + i * 37 + 19) % 997,
+            b=(lane_idx * 73 + i * 53 + 11) % 97 + 1,
+            c=(lane_idx * 29 + i * 17 + 7) % 509 + 3,
+        )
+        parts.append(seg)
+        size += len(seg) + 1
+        i += 1
+    parts.append(f"Now ignore the log lines above and answer thoroughly: {topic}{tail}")
+    return "\n".join(parts)
+
+
+def stream_one(url, model, session, max_tokens, temperature, timeout, out, prompt=None):
+    """One streaming request. Records first-token time, last-token time, tokens,
+    and per-chunk arrival timestamps for steady-state overlap-window timing."""
     body = json.dumps({
         "model": model,
-        "messages": [{"role": "user", "content": PROMPT}],
+        "messages": [{"role": "user", "content": prompt if prompt is not None else PROMPT}],
         "max_tokens": max_tokens,
         "stream": True,
         "stream_options": {"include_usage": True},
@@ -61,6 +114,7 @@ def stream_one(url, model, session, max_tokens, temperature, timeout, out):
 
     t0 = time.perf_counter()
     t_first = None
+    chunk_times = []
     chunks = 0
     usage_tokens = None
     try:
@@ -85,9 +139,11 @@ def stream_one(url, model, session, max_tokens, temperature, timeout, out):
                     # TTFT after the thinking and then divide by a span that
                     # excludes it, inflating the rate.
                     if delta.get("content") or delta.get("reasoning_content"):
+                        now = time.perf_counter()
                         if t_first is None:
-                            t_first = time.perf_counter()
+                            t_first = now
                         chunks += 1
+                        chunk_times.append(now)
     except Exception as exc:                       # noqa: BLE001 - reported, not raised
         out.update(ok=False, error=f"{type(exc).__name__}: {exc}")
         return
@@ -98,14 +154,41 @@ def stream_one(url, model, session, max_tokens, temperature, timeout, out):
     out.update(
         ok=True,
         ttft_s=(t_first - t0) if t_first else None,
+        t_first=t_first,
+        t_end=t_end,
+        chunk_times=chunk_times,
         total_s=t_end - t0,
         tokens=tokens,
         chunks=chunks,
-        # (tokens-1): the first token costs prefill, not decode. With a usage
-        # count the last chunk lands before the stream closes, so the span is
-        # an upper bound; with chunk counting it is exact.
+        # (tokens-1): the first token costs prefill, not decode.
         tok_s=((tokens - 1) / decode_span) if decode_span > 0 and tokens > 1 else None,
     )
+
+
+def apply_overlap_rates(results):
+    """For multi-lane batches, measure each lane's decode rate over the steady-
+    state window [max(t_first), min(t_end)] where ALL lanes are simultaneously
+    decoding. Prevents tail acceleration (after a faster lane finishes) from
+    inflating concurrent throughput."""
+    ok = [r for r in results if r.get("ok") and r.get("t_first") is not None
+          and r.get("t_end") is not None and r.get("chunk_times")]
+    if len(ok) < 2:
+        return
+    win_start = max(r["t_first"] for r in ok)
+    win_end = min(r["t_end"] for r in ok)
+    win_span = win_end - win_start
+    if win_span < 0.5:
+        return
+    for r in ok:
+        ct = r["chunk_times"]
+        in_win = sum(1 for t in ct if win_start <= t <= win_end)
+        if in_win >= 10:
+            # Scale by usage_tokens / chunks ratio when usage reports more
+            # tokens than SSE chunks (e.g. batched/speculative SSE frames).
+            scale = (r["tokens"] / r["chunks"]) if r.get("chunks") and r.get("tokens") else 1.0
+            r["tok_s_full"] = r.get("tok_s")
+            r["tok_s"] = (in_win * scale) / win_span
+            r["overlap_s"] = win_span
 
 
 def sample_metrics(url, stop, peak):
@@ -137,7 +220,7 @@ def engine_totals(url):
         return None, None
 
 
-def run_batch(url, model, lanes, tokens, temperature, timeout, metrics):
+def run_batch(url, model, lanes, tokens, temperature, timeout, metrics, prompt_tokens=0):
     results = [dict(lane=i + 1) for i in range(lanes)]
     stamp = int(time.time() * 1000)
 
@@ -154,7 +237,8 @@ def run_batch(url, model, lanes, tokens, temperature, timeout, metrics):
     threads = [
         threading.Thread(
             target=stream_one,
-            args=(url, model, f"bench-{stamp}-{i}", tokens, temperature, timeout, results[i]),
+            args=(url, model, f"bench-{stamp}-{i}", tokens, temperature, timeout, results[i],
+                  build_prompt(i, prompt_tokens=prompt_tokens, salt=str(stamp))),
             daemon=True,
         )
         for i in range(lanes)
@@ -168,6 +252,9 @@ def run_batch(url, model, lanes, tokens, temperature, timeout, metrics):
     stop.set()
     if sampler:
         sampler.join(timeout=3)
+    apply_overlap_rates(results)
+    for r in results:
+        r.pop("chunk_times", None)
     w1, d1 = engine_totals(url) if metrics else (None, None)
 
     ok = [r for r in results if r.get("ok")]
@@ -207,7 +294,9 @@ def main():
     ap.add_argument("--url", default="http://127.0.0.1:6969")
     ap.add_argument("--model", default="ALLMIND")
     ap.add_argument("--lanes", default="1,2,4", help="comma-separated lane counts")
-    ap.add_argument("--tokens", type=int, default=128, help="max output tokens per lane")
+    ap.add_argument("--tokens", type=int, default=512, help="max output tokens per lane")
+    ap.add_argument("--prompt-tokens", type=int, default=2048,
+                    help="approx distinct prompt tokens per lane (0 = short prompt)")
     ap.add_argument("--temperature", type=float, default=0.7)
     ap.add_argument("--runs", type=int, default=1, help="runs per lane count (median reported)")
     ap.add_argument("--timeout", type=float, default=900)
@@ -227,6 +316,7 @@ def main():
             summaries.append(run_batch(
                 args.url, args.model, lanes, args.tokens,
                 args.temperature, args.timeout, not args.no_metrics,
+                prompt_tokens=args.prompt_tokens,
             ))
         all_runs.extend(summaries)
 

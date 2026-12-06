@@ -344,7 +344,7 @@ def test_avg_curve_weights_by_sample_count():
     assert out[0]["lane_med"] == 210.0, (
         "2 sweep lane-samples at 300 against 3 observations at 150 is "
         "(600+450)/5 = 210, not %r" % out[0]["lane_med"])
-    assert out[0]["cumulative"] == 600.0        # only the measured point has one
+    assert out[0]["cumulative"] == 420.0        # coherent with blended lane_med * lanes
     assert out[0]["cumulative_derived"] is False
     assert out[0]["n_sweep"] == 2 and out[0]["n_obs"] == 3
     assert out[0]["measured"] is True
@@ -2084,3 +2084,42 @@ def test_speed_curve_is_per_model_across_lane_width_presets(monkeypatch, tmp_pat
     path = omabench.export_curve(sh_3["name"], blended, curves_dir=str(tmp_path / "curves"))
     assert os.path.basename(path) == "m.txt"
     assert open(path).read().startswith("M|")
+
+
+def test_transient_intake_queue_blip_does_not_invalidate_concurrent_batch():
+    reqs = [{"ok": True, "tok_s": 310.0, "ttft_s": 0.2, "tokens": 512, "total_s": 1.6},
+            {"ok": True, "tok_s": 312.0, "ttft_s": 0.2, "tokens": 512, "total_s": 1.6}]
+    # Single 1-poll intake blip while peak_active == lanes <= total_slots -> VALID
+    s_ok = omabench.summarize(
+        reqs, lanes=2, tokens=512, runs=1,
+        peak={"active": 2, "queue": 1, "queue_streak": 1, "total_slots": 5},
+        vram_used_gib=None,
+    )
+    assert s_ok["valid"] is True
+    # Sustained queueing (>=2 consecutive polls) -> INVALID
+    s_bad = omabench.summarize(
+        reqs, lanes=2, tokens=512, runs=1,
+        peak={"active": 2, "queue": 1, "queue_streak": 2, "total_slots": 5},
+        vram_used_gib=None,
+    )
+    assert s_bad["valid"] is False and "queue" in s_bad["note"]
+
+
+def test_bench_lanes_distinct_prompts_and_overlap_window():
+    bl = omabench._load_bench_lanes()
+    p0 = bl.build_prompt(0, prompt_tokens=2048, salt="s1")
+    p1 = bl.build_prompt(1, prompt_tokens=2048, salt="s1")
+    assert p0 != p1
+    assert len(p0) > 6000 and len(p1) > 6000
+    # Overlap window: lane 1 runs t=0..2s at 100 tok/s, lane 2 runs t=0..1s at 100 tok/s
+    # then lane 1 accelerates to 300 tok/s during t=1..2s. Overlap [0, 1] must see ~100 tok/s.
+    ct1 = [i * 0.01 for i in range(100)] + [1.0 + i * (1.0 / 300.0) for i in range(300)]
+    ct2 = [i * 0.01 for i in range(100)]
+    res = [
+        {"ok": True, "t_first": 0.0, "t_end": 2.0, "chunk_times": ct1, "tokens": 400, "chunks": 400, "tok_s": 200.0},
+        {"ok": True, "t_first": 0.0, "t_end": 1.0, "chunk_times": ct2, "tokens": 100, "chunks": 100, "tok_s": 100.0},
+    ]
+    bl.apply_overlap_rates(res)
+    assert 95.0 <= res[0]["tok_s"] <= 105.0
+    assert 95.0 <= res[1]["tok_s"] <= 105.0
+

@@ -291,11 +291,11 @@ def _load_bench_lanes():
     spec.loader.exec_module(mod)
     import inspect
     n = len(inspect.signature(mod.stream_one).parameters)
-    if n != 7:
-        raise SystemExit(f"{path} stream_one takes {n} args, omabench calls it "
-                         f"with 7 (url, model, session, max_tokens, temperature, "
-                         f"timeout, out) — the live and repo copies have drifted; "
-                         f"reconcile them before measuring")
+    if n < 7:
+        raise SystemExit(f"{path} stream_one takes {n} args, omabench needs at "
+                         f"least 7 (url, model, session, max_tokens, temperature, "
+                         f"timeout, out[, prompt]) — the live and repo copies have "
+                         f"drifted; reconcile them before measuring")
     return mod
 
 _stream_one = None
@@ -322,9 +322,19 @@ def _sampler(base, backend, out, stop):
     while not stop.is_set():
         st = engine_state(base, backend)
         if st:
-            out["active"] = max(out.get("active") or 0, st["active"] or 0)
-            out["queue"] = max(out.get("queue") or 0, st["queued"] or 0)
-            out["total_slots"] = st["total_slots"] or out.get("total_slots")
+            out.setdefault("queue_while_full", 0)
+            act = st["active"] or 0
+            q = st["queued"] or 0
+            tot = st["total_slots"] or out.get("total_slots")
+            out["active"] = max(out.get("active") or 0, act)
+            out["queue"] = max(out.get("queue") or 0, q)
+            out["total_slots"] = tot
+            # Real slot-exhaustion queueing only happens when slots are full
+            # (active >= total_slots) and requests are still queued behind them.
+            # Seeing queued > 0 while active < total_slots on a multi-lane burst
+            # is normal prefill-admission staging in continuous batching.
+            if q > 0 and tot and act >= tot:
+                out["queue_while_full"] = max(out.get("queue_while_full") or 0, q)
             if st.get("vram_used_gib"):
                 out["vram_used_gib"] = max(out.get("vram_used_gib") or 0.0,
                                            st["vram_used_gib"])
@@ -332,9 +342,11 @@ def _sampler(base, backend, out, stop):
 
 def summarize(requests, lanes, tokens, runs, peak, vram_used_gib):
     """An empty `peak` means the batch was never sampled, which is NOT the same
-    as 'nothing queued'. Unsampled and queued batches are both recorded and both
-    marked invalid: the number is evidence about the run, not a measurement of
-    concurrency."""
+    as 'nothing queued'. Unsampled and genuinely queued batches are both
+    recorded and marked invalid. Prefill-admission staging (queued > 0 briefly
+    while active < total_slots before all `lanes` decode together) is NOT real
+    slot-exhaustion queueing as long as peak_active reached `lanes` within
+    total_slots and queue_while_full stayed 0."""
     rates = [r["tok_s"] for r in requests if r.get("ok") and r.get("tok_s")]
     ttfts = [r["ttft_s"] for r in requests
              if r.get("ok") and r.get("ttft_s") is not None]
@@ -343,11 +355,24 @@ def summarize(requests, lanes, tokens, runs, peak, vram_used_gib):
     if not peak:
         invalid.append("no /metrics sampling — concurrency unverified")
     else:
-        if peak.get("queue"):
-            invalid.append(f"queue peaked at {peak['queue']} — the engine served "
-                           f"fewer lanes at once than were asked for")
         act = peak.get("active")
-        if lanes and act is not None and act < lanes:
+        q_peak = peak.get("queue") or 0
+        tot_slots = peak.get("total_slots")
+        oversub = bool(tot_slots and lanes and lanes > tot_slots)
+        under_active = bool(lanes and act is not None and act < lanes)
+        # If the sampler recorded `queue_while_full` (or if `queue_while_full`
+        # is absent on legacy fixtures), treat queue_while_full > 0, oversub,
+        # or under_active with queue > 0 as real queueing.
+        if "queue_while_full" in peak:
+            real_queue = bool(peak["queue_while_full"]) or (q_peak > 0 and (oversub or under_active))
+        elif "queue_streak" in peak:
+            real_queue = q_peak > 0 and (peak["queue_streak"] >= 2 or oversub or under_active)
+        else:
+            real_queue = q_peak > 0
+        if real_queue:
+            invalid.append(f"queue peaked at {q_peak} — the engine served "
+                           f"fewer lanes at once than were asked for")
+        if under_active:
             invalid.append(f"peak active {act} < lanes {lanes}")
     if not rates:
         invalid.append("no lane produced a rate — there is nothing to average")
@@ -372,8 +397,9 @@ def summarize(requests, lanes, tokens, runs, peak, vram_used_gib):
     }
 
 def run_batch(base, model, backend, lanes, tokens, temperature, timeout,
-              with_metrics=True):
-    """Fire `lanes` streaming requests at once and time every lane."""
+              with_metrics=True, prompt_tokens=2048):
+    """Fire `lanes` streaming requests at once with distinct per-lane prompts
+    and time steady-state concurrent decode on every lane."""
     results = [dict(lane=i + 1) for i in range(lanes)]
     stamp = int(time.time() * 1000)
     stop = threading.Event()
@@ -383,12 +409,18 @@ def run_batch(base, model, backend, lanes, tokens, temperature, timeout,
         sampler = threading.Thread(target=_sampler, args=(base, backend, peak, stop),
                                    daemon=True)
         sampler.start()
+    mod = _load_bench_lanes()
+    timer = _lane_timer()
+    builder = getattr(mod, "build_prompt", None)
+    overlap_fn = getattr(mod, "apply_overlap_rates", None)
     wall0 = time.perf_counter()
-    threads = [threading.Thread(
-        target=_lane_timer(),
-        args=(base, model, f"prof-{stamp}-{i}", tokens, temperature, timeout,
-              results[i]),
-        daemon=True) for i in range(lanes)]
+    threads = []
+    for i in range(lanes):
+        prompt = (builder(i, prompt_tokens=prompt_tokens, salt=str(stamp))
+                  if builder else None)
+        args = (base, model, f"prof-{stamp}-{i}", tokens, temperature, timeout,
+                results[i]) + ((prompt,) if prompt is not None else ())
+        threads.append(threading.Thread(target=timer, args=args, daemon=True))
     for t in threads:
         t.start()
     for t in threads:
@@ -397,6 +429,10 @@ def run_batch(base, model, backend, lanes, tokens, temperature, timeout,
     stop.set()
     if sampler:
         sampler.join(timeout=3)
+    if overlap_fn:
+        overlap_fn(results)
+    for r in results:
+        r.pop("chunk_times", None)
     s = summarize(results, lanes, tokens, 1, peak, peak.get("vram_used_gib"))
     s["wall_s"] = wall
     return s
@@ -588,10 +624,21 @@ def cmd_sweep(args):
               "count, so no measurement here could be attributed to a boot "
               "shape. The server was not touched.")
         return 2
+    prompt_tokens = getattr(args, "prompt_tokens", 2048)
     print(f"target {args.url}  model {sh['name']}  backend {sh['backend']}  "
-          f"booted slots {slots}")
+          f"booted slots {slots}  prompt ~{prompt_tokens}t  decode {args.tokens}t")
     prof = load_profile(sh, slots=slots)
     print(f"profile {profile_path(sh, slots)}")
+
+    if getattr(args, "warmup", False):
+        ok, _ = wait_idle(args.url, sh["backend"], wait=min(args.wait, 15))
+        if ok:
+            try:
+                run_batch(args.url, args.model, sh["backend"], 1, 16,
+                          args.temperature, min(args.timeout, 60),
+                          with_metrics=False, prompt_tokens=0)
+            except Exception:
+                pass
 
     measured_any, skips = 0, []
     for lanes in ladder(args.lanes, slots):
@@ -604,7 +651,8 @@ def cmd_sweep(args):
                 continue
             runs.append(run_batch(args.url, args.model, sh["backend"], lanes,
                                   args.tokens, args.temperature, args.timeout,
-                                  with_metrics=not args.no_metrics))
+                                  with_metrics=not args.no_metrics,
+                                  prompt_tokens=prompt_tokens))
         if not runs:
             continue
         point = dict(runs[0])
@@ -789,8 +837,12 @@ def avg_curve(curve):
         # numbers on one row stopped making arithmetic sense together.
         cums = [(x["w"], x["cum"]) for x in use if x.get("cum")]
         derived = not cums
-        cum = ((sum(w * c for w, c in cums) / sum(w for w, _ in cums))
-               if cums else rate * lanes)
+        # Weight cumulative over the exact same `use` set as `lane_med` (using
+        # rate * lanes for passive points that lack a measured cumulative), so
+        # blended lane_med and cumulative never contradict each other (e.g.
+        # 1 lane reporting 391 per-lane beside 351 cumulative).
+        cum = (sum(x["w"] * (x["cum"] if x.get("cum") else x["rate"] * lanes)
+                   for x in use) / tw) if cums else rate * lanes
         out.append({"kind": "avg", "lanes": lanes, "lane_med": round(rate, 1),
                     "cumulative": round(cum, 1), "cumulative_derived": derived,
                     "n": n_sweep + n_obs, "n_sweep": n_sweep, "n_obs": n_obs,
@@ -1634,7 +1686,11 @@ def main(argv=None):
 
     s = sub.add_parser("sweep", help="incremental concurrency sweep (generates load)")
     s.add_argument("--lanes", help="default 1..booted slots")
-    s.add_argument("--tokens", type=int, default=256)
+    s.add_argument("--tokens", type=int, default=512)
+    s.add_argument("--prompt-tokens", type=int, default=2048,
+                   help="approx distinct prompt tokens per lane (0 = short prompt)")
+    s.add_argument("--no-warmup", dest="warmup", action="store_false", default=True,
+                   help="skip the 16-token warmup before lane 1")
     s.add_argument("--runs", type=int, default=2)
     s.add_argument("--temperature", type=float, default=0.7)
     s.add_argument("--timeout", type=float, default=900)
