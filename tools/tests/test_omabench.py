@@ -1462,3 +1462,28 @@ def test_report_writes_its_svg_atomically(monkeypatch, tmp_path):
     assert str(target) in seen, (
         "report opened the canonical path directly; an interrupted run leaves a "
         "half-written SVG that reads later like a render bug")
+
+
+def test_a_sweep_that_skipped_blames_the_actual_reason(monkeypatch, tmp_path,
+                                                       capsys):
+    # The headline used to assert "because the engine never went idle" for every
+    # skip. With a mistyped --url the per-run line said "cannot read a port from
+    # 'http://localhost'" while the summary sent the reader off chasing household
+    # load, and the follow-up advice ("rerun with --lanes 1,4 on an idle engine")
+    # reinforced the wrong diagnosis.
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    monkeypatch.setattr(omabench, "shape", lambda *a, **k: {
+        "name": "M", "backend": "basalt", "parallel": 4, "max_context": 100})
+    monkeypatch.setattr(omabench, "engine_state", lambda *a, **k: {
+        "total_slots": 4, "vram_used_gib": 1.0, "vram_total_gib": 2.0})
+    monkeypatch.setattr(omabench, "run_batch", lambda *a, **k: pytest.fail(
+        "no load may be generated when the gate cannot be checked"))
+    rc = omabench.cmd_sweep(argparse.Namespace(
+        url="http://localhost", model="m", lanes="1,2", runs=1, tokens=8,
+        temperature=0.0, timeout=5, wait=0.1, no_metrics=True, min_ratio=0.7))
+    err = capsys.readouterr().err
+    assert rc == 3
+    assert "cannot read a port" in err, err
+    assert "never went idle" not in err, (
+        "the summary invented a cause the gate never reported")

@@ -515,14 +515,14 @@ def cmd_sweep(args):
     prof = load_profile(sh, slots=slots)
     print(f"profile {profile_path(sh, slots)}")
 
-    measured_any, skipped = 0, 0
+    measured_any, skips = 0, []
     for lanes in ladder(args.lanes, slots):
         runs = []
         for run_i in range(args.runs):
             ok, why = wait_idle(args.url, sh["backend"], wait=args.wait)
             if not ok:
                 print(f"  lanes {lanes} run {run_i + 1}: SKIPPED — {why}")
-                skipped += 1
+                skips.append(why)
                 continue
             runs.append(run_batch(args.url, args.model, sh["backend"], lanes,
                                   args.tokens, args.temperature, args.timeout,
@@ -611,8 +611,19 @@ def cmd_sweep(args):
         # this round; this one — zero batches fired, nothing written — still said
         # "next: report" and exited 0, so `sweep && curve --refresh` would
         # happily publish last month's numbers.
-        print(f"\nmeasured nothing — {skipped} run(s) skipped because the engine "
-              f"never went idle. Nothing was written.", file=sys.stderr)
+        #
+        # The skip reasons are carried through rather than asserted away. Blaming
+        # household load for every skip sent readers chasing a busy flat when the
+        # actual cause was a mistyped --url or an engine that would not answer
+        # /metrics; the per-run lines already said so, and the headline did not.
+        if len(set(skips)) == 1:
+            cause = f" — all skipped for the same reason: {skips[0]}"
+        elif skips:
+            cause = " — for varied reasons, see the per-run lines above"
+        else:
+            cause = " — the lane ladder was empty"
+        print(f"\nmeasured nothing — {len(skips)} run(s) skipped{cause}. "
+              f"Nothing was written.", file=sys.stderr)
         return 3
     print("next: omabench.py report")
     return 0
