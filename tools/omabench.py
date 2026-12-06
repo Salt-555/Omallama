@@ -36,7 +36,13 @@ LEGACY_SESSIONS = os.path.expanduser("~/.config/llama-server/sessions")
 
 MODEL_JSON = os.path.expanduser("~/.config/llama-server/model.json")
 
-SUPPORTED = ("basalt", "llama")
+# "gufo" is a llama.cpp fork, and modelctl.sh writes it into model.json for at
+# least one shipped preset while config/probe.sh treats llama and gufo as one
+# family (Prometheus text under llamacpp: names, which is exactly what
+# parse_state's DEFAULT_FAMILY already reads). Leaving it out meant booting that
+# preset killed the whole curve feature with a message denying gufo was
+# llama-family, while the bar and panel kept working.
+SUPPORTED = ("basalt", "llama", "gufo")
 
 PASSIVE_KEEP = 30
 
@@ -48,8 +54,19 @@ def shape(model_json=None):
     (llama.cpp presets) and `max_running_requests` (sglang) are one idea under
     three keys; normalise to `parallel`."""
     if model_json is None:
-        with open(MODEL_JSON) as fh:
-            model_json = json.load(fh)
+        # model.json is written concurrently by modelctl.sh during a model
+        # switch, so a truncated read is a routine race, not a bug. Every other
+        # input this tool reads gets a named refusal; this one raised a raw
+        # traceback with exit 1, indistinguishable from a tool failure.
+        try:
+            with open(MODEL_JSON) as fh:
+                model_json = json.load(fh)
+        except (OSError, ValueError) as exc:
+            raise ConfigUnreadable(
+                "%s cannot be read (%s). It is written by modelctl.sh during a "
+                "model switch; if a switch was interrupted, restore it before "
+                "measuring. Nothing was written and the server was not touched."
+                % (MODEL_JSON, exc))
     return {
         "name": model_json.get("name") or os.path.basename(model_json.get("model", "")),
         # Case-normalised once here: monitor.sh lowercases this field, cardmode
@@ -75,6 +92,10 @@ def profile_path(shape_, slots=None):
 
 class ProfileUnreadable(RuntimeError):
     """A profile that exists but cannot be parsed is not the same as none."""
+
+
+class ConfigUnreadable(RuntimeError):
+    """model.json exists but cannot be read: refuse, do not traceback."""
 
 
 def load_profile(shape_, slots=None, path=None):
@@ -428,12 +449,22 @@ def knee(curve, min_ratio=0.5):
     """Largest lane count whose per-lane speed is at or above `min_ratio` of the
     solo lane — where adding a lane stops paying for itself in per-token
     latency. Accepts a raw curve or an avg_curve blend; filtering on
-    kind == "sweep" alone would return None for every blended input. Advisory
+    kind == "sweep" alone would return None for every blended input. Only lanes
+    carrying measured evidence participate: a blended lane backed purely by
+    inferred real traffic cannot create a recommendation. Advisory
     only, and derived only from lanes that have a solo reference — with no lane
     1 measured, there is nothing to measure a ratio against and this returns
     None rather than guessing."""
+    # `measured` is the rule that keeps this honest. A blended point for a lane
+    # no sweep ever reached carries observations only, and observations are
+    # concurrency inferred from request spans -- including legacy captures with no
+    # model tag, attributed to whatever is resident today. Allowing those to set
+    # the ratio would let stale traffic pin the one number this tool recommends
+    # with, which is what est_concurrency's own docstring promises they never do.
+    # Raw sweep points have no `measured` key, so they default to True.
     sweep = [c for c in curve if c.get("kind") in ("sweep", "avg")
-             and c.get("valid", True) and c.get("lane_med")]
+             and c.get("valid", True) and c.get("lane_med")
+             and c.get("measured", True)]
     solo = next((c["lane_med"] for c in sweep if c["lanes"] == 1), None)
     if not solo:
         return None
@@ -461,10 +492,10 @@ def cmd_sweep(args):
         # "Basalt" refused the one command that produces data while report and
         # watch accepted the same runtime.
         return stop
-    if not (sh.get("name") or "").strip():
-        print("refusing: model.json reports no model name, so no measurement "
-              "made here could ever be attributed to a model. The server was "
-              "not touched.")
+    if not (sh.get("name") or "").strip() or not slug(sh.get("name") or ""):
+        print("refusing: model.json reports no model name that can be turned "
+              "into a curve filename, so no measurement made here could ever be "
+              "attributed to a model. The server was not touched.")
         return 2
     st = engine_state(args.url, sh["backend"])
     if st is None:
@@ -619,6 +650,7 @@ def avg_curve(curve):
             w = 1.0
         by_lane.setdefault(int(lanes), []).append({
             "w": max(w, 1.0), "rate": lane_med, "passive": is_passive,
+            "legacy": bool(p.get("legacy")),
             "valid": bool(p.get("valid", True)),
             # Carried through so the aggregation below can tell newest from
             # oldest. Without it every entry compares as ts 0 and "newest"
@@ -650,15 +682,24 @@ def avg_curve(curve):
         rate = sum(x["w"] * x["rate"] for x in use) / tw
         n_sweep = int(sum(x["w"] for x in basis))
         n_obs = int(sum(x["w"] for x in obs_pts))
+        # Reported through --json: how much of this lane's observational weight
+        # rests on a capture with no model tag.
+        n_obs_legacy = int(sum(x["w"] for x in obs_pts if x.get("legacy")))
         measured = bool(sweep_pts)
-        cums = [(x["w"], x["cum"]) for x in pts if x.get("cum")]
+        # Same evidence as the rate. Round 4 routed the contaminated points out
+        # of lane_med and left them here, so a recovered lane exported
+        # "4 lanes at 260 tok/s" beside a cumulative still dragged by every
+        # queued batch (760 where the clean evidence says 1040), and the two
+        # numbers on one row stopped making arithmetic sense together.
+        cums = [(x["w"], x["cum"]) for x in use if x.get("cum")]
         derived = not cums
         cum = ((sum(w * c for w, c in cums) / sum(w for w, _ in cums))
                if cums else rate * lanes)
         out.append({"kind": "avg", "lanes": lanes, "lane_med": round(rate, 1),
                     "cumulative": round(cum, 1), "cumulative_derived": derived,
                     "n": n_sweep + n_obs, "n_sweep": n_sweep, "n_obs": n_obs,
-                    "measured": measured, "valid": valid})
+                    "measured": measured, "valid": valid,
+                    "n_obs_legacy": n_obs_legacy})
     return out
 
 class EmptyCurve(RuntimeError):
@@ -693,6 +734,16 @@ def export_curve(model_name, points, knee_lane=None, curves_dir=None):
     if not (model_name or "").strip():
         raise ValueError("export_curve: blank model name; refusing to write "
                          "a curve that no panel could ever display")
+    if not slug(model_name):
+        # The failure condition was never "empty string", it was "empty SLUG". A
+        # name of pure punctuation or non-Latin script ("!!!" or "模型") passes a
+        # strip() check, slugs to "", and writes a hidden ".txt" the panel can
+        # never read: GPU minutes spent, measurements orphaned, widget says
+        # "none for this model yet" forever. Note slug() invents "unknown" for a
+        # falsy name, so slug() alone cannot catch the blank case above.
+        raise ValueError("export_curve: %r slugs to an empty filename; refusing "
+                         "to write a curve file no panel can derive"
+                         % (model_name,))
     if not _emittable(points):
         # The rule lives here, next to the write, rather than in each caller:
         # every caller that forgot it blanked the file the panel renders.
@@ -798,8 +849,11 @@ def cmd_watch(args):
             # 120-minute capture died at minute 4 with a traceback and never
             # printed the summary that tells you the file exists.
             misses += 1
-            print(f"  {int(time.time() - t_start)}s: scrape failed ({exc!r}) "
-                  f"— continuing", flush=True)
+            # Named by exception class: a permissions error on the capture file
+            # is not the engine being slow, and "scrape failed" sent readers to
+            # the engine for a local disk problem.
+            print(f"  {int(time.time() - t_start)}s: sample failed "
+                  f"({type(exc).__name__}: {exc}) — continuing", flush=True)
             time.sleep(args.interval)
             continue
         lines += w
@@ -808,7 +862,13 @@ def cmd_watch(args):
             print(f"  {int(time.time() - t_start)}s: lines={lines} "
                   f"ids={len(seen)} misses={misses}", flush=True)
         time.sleep(args.interval)
-    print(f"captured {lines} lines, {misses} misses → {path}")
+    if lines or misses or os.path.exists(path):
+        print(f"captured {lines} lines, {misses} misses → {path}")
+    else:
+        # A zero-length window used to print a path to a file that was never
+        # created, sending the reader to look for a capture that does not exist.
+        print(f"captured nothing: the window (--minutes {args.minutes:g}) "
+              f"elapsed before the first sample. No file written.")
     return 0
 
 def est_concurrency(req, reqs):
@@ -831,9 +891,20 @@ def observed_curve(reqs, min_n=3):
         lanes = est_concurrency(r, reqs)
         if lanes is None:
             continue     # no usable timestamp is not evidence of a lane count
-        buckets.setdefault(lanes, []).append(rate)
-    return [{"kind": "passive", "lanes": c, "lane_med": statistics.median(v),
-             "n": len(v)} for c, v in sorted(buckets.items()) if len(v) >= min_n]
+        buckets.setdefault(lanes, []).append(r)
+    out = []
+    for c, rows in sorted(buckets.items()):
+        if len(rows) < min_n:
+            continue
+        rates = [r["decode_tok_s"] for r in rows]
+        # Carried through so a legacy-attributed observation is still recognisable
+        # after bucketing. load_passive marks these, and dropping the mark here is
+        # what let a November capture of an unknown model look like today's real
+        # traffic all the way into a blended point.
+        out.append({"kind": "passive", "lanes": c,
+                    "lane_med": statistics.median(rates), "n": len(rows),
+                    "legacy": any(r.get("legacy") for r in rows)})
+    return out
 
 def observations_by_file(reqs_by_file, min_n=3):
     return [dict(o, source=src)
@@ -1051,11 +1122,34 @@ def cmd_report(args):
     print(f"{sh['name']}  ·  ctx {sh['max_context']}  ·  booted slots {slots}")
     print(f"{'lanes':>6} {'per-lane':>10} {'cumulative':>11} {'ttft':>7}  kind")
     print("-" * 52)
+    derived_rows = 0
+    legacy_rows = 0
     for p in merged:
-        cum = p.get("cumulative") or p.get("lane_med") or 0
-        print(f"{p['lanes']:>6} {p.get('lane_med') or 0:>10.1f} {cum:>11.1f} "
-              f"{p.get('ttft_med') or 0:>7.2f}  {p['kind']}"
-              f"{'' if p.get('valid', True) else ' (invalid: ' + (p.get('note') or '') + ')'}")
+        has_cum = p.get("cumulative")
+        # A passive point has no cumulative, and printing its PER-LANE rate under
+        # a header that says "cumulative" made a 210 tok/s observation at 3 lanes
+        # read as a 3x collapse in aggregate throughput. It is now the arithmetic
+        # upper bound it stands in for, marked, with the rule stated below the
+        # table.
+        cum = has_cum if has_cum else (p.get("lane_med") or 0) * (p.get("lanes") or 0)
+        derived_rows += 0 if has_cum else 1
+        note = "" if p.get("valid", True) else " (invalid: " + (p.get("note") or "") + ")"
+        if p.get("kind") == "passive" and str(p.get("source", "")).startswith("watch-"):
+            # load_passive attributes untagged legacy captures to whatever model
+            # is resident now. That assumption is the operator's to make, so it
+            # gets printed rather than silently blended into the table.
+            legacy_rows += 1
+            note += " (untagged legacy capture, attributed to this model)"
+        print(f"{p['lanes']:>6} {p.get('lane_med') or 0:>10.1f} "
+              f"{cum:>10.1f}{'*' if not has_cum else ' '}"
+              f"{p.get('ttft_med') or 0:>7.2f}  {p['kind']}{note}")
+    if derived_rows:
+        print(f"  * cumulative not recorded for {derived_rows} row(s) (observations "
+              f"carry a per-lane rate only); shown as per-lane x lanes.")
+    if legacy_rows:
+        print(f"  {legacy_rows} row(s) come from legacy captures that carry no model "
+              f"tag and were attributed to the resident model. Excluded from the "
+              f"knee, which only measured lanes can set.")
     if args.json:
         print(json.dumps(merged, indent=2))
         return 0
@@ -1076,8 +1170,14 @@ def cmd_report(args):
     dest_dir = os.path.dirname(out)
     if dest_dir:                       # a bare filename has no directory to make
         os.makedirs(dest_dir, exist_ok=True)
-    with open(out, "w") as fh:
+    # Same discipline as every other artifact this tool writes: the profiles and
+    # the widget's curve line already go out tmp+rename, and an interrupted report
+    # was leaving a half-written SVG at the canonical path to be mistaken for a
+    # render bug later.
+    tmp = out + ".tmp"
+    with open(tmp, "w") as fh:
         fh.write(svg)
+    os.replace(tmp, out)
     print(f"\ngraph: {out}")
     print('display: desktop_preview(action="open", url="<absolute path above>") '
           '— then LOOK at it; a well-formed XML file is not evidence the '
@@ -1123,9 +1223,10 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         return args.fn(args)
-    except ProfileUnreadable as exc:
-        # One handler for every subcommand: the point is that no read path may
-        # quietly proceed as if the user's measurements did not exist.
+    except (ProfileUnreadable, ConfigUnreadable) as exc:
+        # One handler for every subcommand and both config inputs: the point is
+        # that no read path may quietly proceed as if the user's data did not
+        # exist, and none may answer a bad file with a Python traceback.
         print(str(exc), file=sys.stderr)
         return 2
 
@@ -1162,11 +1263,12 @@ def cmd_curve(args):
         # none: an sglang boot could export a curve for a runtime report refuses
         # to print a table for.
         return stop
-    if not (sh.get("name") or "").strip():
+    if not (sh.get("name") or "").strip() or not slug(sh.get("name") or ""):
         # Before engine_state: a nameless identity has nothing to export, and
         # this path must not query the engine for a file it will not write.
-        print("refusing: model.json reports no model name — nothing to name "
-              "the curve file with", file=sys.stderr)
+        print("refusing: model.json reports no model name that can be turned "
+              "into a curve filename — nothing to name the curve file with",
+              file=sys.stderr)
         return 1
     st = engine_state(args.url, sh["backend"])
     slots = (st or {}).get("total_slots") or sh.get("parallel")

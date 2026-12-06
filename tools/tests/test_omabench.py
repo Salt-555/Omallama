@@ -238,16 +238,22 @@ def test_avg_curve_weights_by_sample_count():
     # One measured batch at 300, three observations at 150. Weighted -> 187.5;
     # an unweighted mean of the two numbers would be 225. The gap is the point:
     # a lane with 3 observations must not be outshouted by a single batch.
+    # n_samples, not n: avg_curve weights sweep points by n_samples and falls
+    # back to 1.0 when it is absent, so a fixture setting only "n" silently
+    # tested the fallback instead of the weighting.
     curve = [
-        {"kind": "sweep", "lanes": 2, "lane_med": 300.0, "cumulative": 600.0, "n": 1},
+        {"kind": "sweep", "lanes": 2, "lane_med": 300.0, "cumulative": 600.0,
+         "n_samples": 2},
         {"kind": "passive", "lanes": 2, "lane_med": 150.0, "n": 3},
     ]
     out = omabench.avg_curve(curve)
     assert len(out) == 1
-    assert out[0]["lane_med"] == 187.5
+    assert out[0]["lane_med"] == 210.0, (
+        "2 sweep lane-samples at 300 against 3 observations at 150 is "
+        "(600+450)/5 = 210, not %r" % out[0]["lane_med"])
     assert out[0]["cumulative"] == 600.0        # only the measured point has one
     assert out[0]["cumulative_derived"] is False
-    assert out[0]["n_sweep"] == 1 and out[0]["n_obs"] == 3
+    assert out[0]["n_sweep"] == 2 and out[0]["n_obs"] == 3
     assert out[0]["measured"] is True
 
 def test_avg_curve_never_lets_a_passive_point_invent_cumulative():
@@ -262,10 +268,16 @@ def test_avg_curve_drops_lanes_with_no_rate():
     assert omabench.avg_curve([{"kind": "sweep", "lanes": 2, "lane_med": None}]) == []
 
 def test_avg_curve_averages_repeated_sweeps_of_the_same_lane():
-    curve = [{"kind": "sweep", "lanes": 1, "lane_med": 500.0, "cumulative": 500.0, "n": 1},
-             {"kind": "sweep", "lanes": 1, "lane_med": 600.0, "cumulative": 600.0, "n": 1}]
+    # Unequal sample counts, so this fails if sweep weighting regresses to the
+    # 1.0 fallback (which would give 550 and let the old bug hide).
+    curve = [{"kind": "sweep", "lanes": 1, "lane_med": 500.0, "cumulative": 500.0,
+              "n_samples": 3, "ts": 1},
+             {"kind": "sweep", "lanes": 1, "lane_med": 600.0, "cumulative": 600.0,
+              "n_samples": 1, "ts": 2}]
     out = omabench.avg_curve(curve)
-    assert len(out) == 1 and out[0]["lane_med"] == 550.0
+    assert len(out) == 1 and out[0]["lane_med"] == 525.0, (
+        "3 samples at 500 and 1 at 600 is 525; 550 means the weight was ignored")
+    assert out[0]["n_sweep"] == 4
 
 def test_avg_curve_propagates_invalid_and_keeps_the_lane_shape():
     # An INVALID (queued) measured batch still contributes its shape but marks
@@ -733,8 +745,14 @@ def test_report_knee_matches_the_blended_knee(monkeypatch, tmp_path, capsys):
     assert "knee: lanes ≤1" in out, (
         "report published a knee that is not the blended knee; the table, the "
         "graph marker and the widget must agree")
-    assert omabench.knee(omabench.avg_curve([dict(p) for p in MERGED]),
-                         0.7) == 1
+    # Comparing the printed knee with the drawn one. Recomputing knee(avg_curve(
+    # MERGED)) and comparing it with itself, as this assertion used to, cannot
+    # fail: it restates the implementation instead of checking the artefact.
+    svg = io.open(str(tmp_path / "g.svg")).read()
+    assert 'knee at 1<' in svg, (
+        "the table says lane 1 and the graph marker is somewhere else: %r"
+        % [seg for seg in svg.split(">") if "knee at" in seg])
+    assert "knee at 2" not in svg
 
 
 def test_report_says_so_when_there_is_no_knee(monkeypatch, tmp_path, capsys):
@@ -846,7 +864,7 @@ def test_curve_refuses_to_overwrite_a_good_export(monkeypatch, tmp_path):
                                                min_ratio=0.7, refresh=True))
     assert io.open(cfile).read().strip() == good, (
         "an unreadable engine must not be able to blank the widget's curve")
-    assert rc != 0
+    assert rc == 3, "3 is the documented 'refused, existing file intact' code"
 
 
 def test_a_pipe_in_a_model_name_cannot_shift_the_fields():
@@ -910,7 +928,7 @@ def test_only_invalid_points_cannot_blank_the_widget_line(monkeypatch, tmp_path)
                                                min_ratio=0.7, refresh=True))
     assert io.open(cfile).read().strip() == good, (
         "a curve of only queued points blanked the file the panel renders")
-    assert rc != 0
+    assert rc == 3, "3 is the documented 'refused, existing file intact' code"
 
 
 def test_export_curve_refuses_an_empty_payload_rather_than_writing_it(tmp_path):
@@ -965,7 +983,7 @@ def test_watch_survives_one_failed_scrape(monkeypatch, tmp_path, capsys):
         url="http://127.0.0.1:9", minutes=0.005, interval=0.0, quiet=True))
     assert calls["n"] >= 3, "the loop stopped at the first failure"
     assert rc == 0
-    assert "scrape failed" in capsys.readouterr().out
+    assert "sample failed" in capsys.readouterr().out
 
 
 def test_a_profile_that_cannot_be_read_is_not_no_measurements(monkeypatch,
@@ -975,6 +993,9 @@ def test_a_profile_that_cannot_be_read_is_not_no_measurements(monkeypatch,
     # owner still holds, and let `sweep` overwrite it.
     _sandbox(monkeypatch, tmp_path)
     sh = {"name": "M", "max_context": 100, "parallel": 4}
+    if os.geteuid() == 0:
+        pytest.skip("root ignores file permissions, so this fixture proves "
+                    "nothing under a root run")
     path = tmp_path / "profiles" / "m-ctx100-slots4.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"ctx": 100, "slots": 4,
@@ -1283,3 +1304,161 @@ def test_the_newest_point_decides_validity_in_both_directions():
                         dict(_good(3, 300.0), ts=2000)]
     lane = [p for p in omabench.avg_curve(dirty_then_clean) if p["lanes"] == 3][0]
     assert lane["valid"] is True
+
+
+# ===== round 5: findings from the final verification wave =================
+
+def test_the_cumulative_blend_uses_the_same_clean_evidence_as_the_rate():
+    # Round 4 routed contaminated points out of lane_med and left them in the
+    # cumulative blend, so a recovered lane printed a clean rate beside a
+    # ceiling still dragged by the queued batch, and the row stopped making
+    # arithmetic sense.
+    dirty = dict(_good(4, 120.0), ts=1000, valid=False, peak_queue=2,
+                 cumulative=480.0, note="queue peaked at 2")
+    clean = dict(_good(4, 260.0), ts=2000, cumulative=1040.0)
+    lane = [p for p in omabench.avg_curve([dirty, clean]) if p["lanes"] == 4][0]
+    assert lane["lane_med"] == 260.0
+    assert lane["cumulative"] == 1040.0, (
+        "the cumulative still averaged the queued batch: %r" % lane["cumulative"])
+    assert lane["cumulative"] == lane["lane_med"] * 4, (
+        "one row cannot report 260 per lane and a ceiling that is not 4x it")
+
+
+def test_a_lane_backed_only_by_observations_cannot_set_the_knee():
+    # est_concurrency promises observed points "never drive a recommendation";
+    # knee() took blended points, so 50 inferred requests at lane 4 pinned the
+    # recommendation with no measured evidence behind it at all.
+    blended = omabench.avg_curve([
+        {"kind": "sweep", "lanes": 1, "lane_med": 500.0, "cumulative": 500.0,
+         "n_samples": 1, "valid": True, "ts": 1},
+        {"kind": "passive", "lanes": 4, "lane_med": 480.0, "n": 50},
+        {"kind": "passive", "lanes": 8, "lane_med": 470.0, "n": 50},
+    ])
+    assert [p for p in blended if p["lanes"] == 8][0]["measured"] is False
+    assert omabench.knee(blended, 0.5) == 1, (
+        "the knee was set by lanes no sweep ever measured")
+
+
+def test_the_legacy_mark_survives_bucketing_and_reaches_the_blend():
+    reqs = [{"start": 1000.0, "duration_s": 4.0, "decode_tok_s": 200.0 + i,
+             "legacy": True} for i in range(4)]
+    pts = omabench.observed_curve(reqs, min_n=3)
+    assert pts and all(p["legacy"] is True for p in pts), (
+        "load_passive's legacy mark was dropped at bucketing, so a November "
+        "capture of an unknown model became indistinguishable from live traffic")
+    lane = omabench.avg_curve(pts)[0]
+    assert lane["n_obs_legacy"] == lane["n_obs"] == 4
+
+
+def test_report_labels_rows_from_untagged_legacy_captures(monkeypatch, tmp_path,
+                                                          capsys):
+    _report_env(monkeypatch, tmp_path, [
+        {"kind": "passive", "lanes": 2, "lane_med": 300.0, "n": 6,
+         "source": "watch-20261114-161222.jsonl"},
+    ])
+    rc = omabench.cmd_report(argparse.Namespace(
+        url="http://127.0.0.1:9", min_ratio=0.7, json=False,
+        svg=str(tmp_path / "g.svg")))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "untagged legacy capture" in out, (
+        "attributed traffic was presented as this model's own real traffic")
+    assert "Excluded from the knee" in out
+
+
+def test_report_marks_a_cumulative_it_had_to_derive(monkeypatch, tmp_path,
+                                                    capsys):
+    # A passive point has no cumulative. Printing its per-lane rate under the
+    # "cumulative" header made 300 tok/s at 2 lanes read as a 3x collapse.
+    _report_env(monkeypatch, tmp_path, [
+        {"kind": "passive", "lanes": 3, "lane_med": 210.0, "n": 5},
+    ])
+    omabench.cmd_report(argparse.Namespace(
+        url="http://127.0.0.1:9", min_ratio=0.7, json=False,
+        svg=str(tmp_path / "g.svg")))
+    out = capsys.readouterr().out
+    assert "630" in out, "210 tok/s at 3 lanes must not print 210 as cumulative"
+    assert "per-lane x lanes" in out
+
+
+def test_a_name_that_slugs_to_nothing_is_refused_everywhere(monkeypatch, tmp_path):
+    # The guard was `.strip()`, and the failure condition is an empty SLUG: a
+    # name of pure punctuation or non-Latin script passes strip(), slugs to "",
+    # and writes a hidden ".txt" the panel can never derive.
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    name = "模型"
+    assert omabench.slug(name) == ""
+    with pytest.raises(ValueError):
+        omabench.export_curve(name, [_good(1, 500.0)],
+                              curves_dir=str(tmp_path / "c"))
+    fired = []
+    monkeypatch.setattr(omabench, "shape", lambda *a, **k: {
+        "name": name, "backend": "basalt", "parallel": 4, "max_context": 100})
+    monkeypatch.setattr(omabench, "engine_state", lambda *a, **k: {
+        "total_slots": 4, "vram_used_gib": 1.0, "vram_total_gib": 2.0})
+    monkeypatch.setattr(omabench, "run_batch", lambda *a, **k: fired.append(1))
+    rc = omabench.cmd_sweep(argparse.Namespace(
+        url="http://127.0.0.1:9", model="m", lanes="1", runs=1, tokens=8,
+        temperature=0.0, timeout=5, wait=1, no_metrics=True, min_ratio=0.7))
+    assert rc == 2 and not fired, "GPU minutes spent on an unattributable name"
+    assert omabench.cmd_curve(argparse.Namespace(
+        url="http://127.0.0.1:9", min_ratio=0.7, refresh=True)) == 1
+
+
+def test_a_gufo_boot_is_measurable(monkeypatch, tmp_path):
+    # modelctl.sh writes backend "gufo" into model.json for a shipped preset and
+    # config/probe.sh treats llama and gufo as one family; the tool refused it
+    # while denying gufo was llama-family, killing the feature the bar kept
+    # showing.
+    st = omabench.shape({"name": "M", "backend": "gufo", "parallel": 4})
+    assert omabench._refuse_unsupported(st, "sweep") is None
+
+
+def test_an_unreadable_model_json_is_a_refusal_not_a_traceback(monkeypatch,
+                                                               tmp_path, capsys):
+    # modelctl.sh rewrites model.json during a model switch, so a truncated read
+    # is a routine race. Exit 1 with a traceback looked like a tool bug.
+    _sandbox(monkeypatch, tmp_path)
+    io.open(omabench.MODEL_JSON, "w").write('{"name": "trunc')
+    rc = omabench.main(["curve"])
+    assert rc == 2, "a bad config file must not surface as an unhandled exception"
+    assert "model.json" in capsys.readouterr().err
+
+
+def test_watch_with_a_zero_window_does_not_advertise_a_file_that_is_not_there(
+        monkeypatch, tmp_path, capsys):
+    _sandbox(monkeypatch, tmp_path)
+    monkeypatch.setattr(omabench, "shape", lambda *a, **k: {
+        "name": "M", "backend": "basalt", "parallel": 4, "max_context": 100})
+    monkeypatch.setattr(omabench, "watch_once", lambda *a, **k: pytest.fail(
+        "a zero-length window must not sample at all"))
+    rc = omabench.cmd_watch(argparse.Namespace(
+        url="http://127.0.0.1:9", minutes=0, interval=1, quiet=True))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "No file written" in out, out.strip().splitlines()[-1:]
+
+
+def test_report_writes_its_svg_atomically(monkeypatch, tmp_path):
+    # Profiles and the widget's line already go out tmp+rename; an interrupted
+    # report left a half SVG at the canonical path to be read as a render bug.
+    _report_env(monkeypatch, tmp_path, [
+        {"kind": "sweep", "lanes": 1, "lane_med": 500.0, "cumulative": 500.0,
+         "valid": True}])
+    target = tmp_path / "g.svg"
+    seen = []
+    real_replace = os.replace
+
+    def spy(src, dst, *a, **k):
+        seen.append(str(dst))
+        return real_replace(src, dst, *a, **k)
+
+    monkeypatch.setattr(omabench.os, "replace", spy)
+    omabench.cmd_report(argparse.Namespace(
+        url="http://127.0.0.1:9", min_ratio=0.7, json=False, svg=str(target)))
+    assert target.exists()
+    assert not (tmp_path / "g.svg.tmp").exists(), "left a staging file behind"
+    assert str(target) in seen, (
+        "report opened the canonical path directly; an interrupted run leaves a "
+        "half-written SVG that reads later like a render bug")
