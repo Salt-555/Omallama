@@ -858,3 +858,285 @@ def test_a_pipe_in_a_model_name_cannot_shift_the_fields():
     assert f[1] == "7", "the stamp must stay in field 1, not drift into the knee"
     line = omabench.curve_line("two\nlines", [], stamp=7)
     assert len(line.split("|")) == 5 and "\n" not in line
+
+
+# ===== round 3: holes left by my own round-1 fixes =========================
+# The third review wave showed seven of the round-1 fixes were partial. Each
+# test below failed against the round-2 module (0125c37) and passes now; the
+# two-predicate blanking bug in particular survived round 1 because the guard
+# asked "is the blend empty" while the renderer asked "is this point valid".
+
+def _queued(lanes, rate=120.0):
+    """A measured point whose batch hit the queue.
+
+    It carries a (depressed) rate, because that is what a queued batch actually
+    produces. A rateless point is dropped by avg_curve entirely, which is the
+    different case the old guard already happened to catch."""
+    return {"ts": 1, "kind": "sweep", "lanes": lanes, "lane_med": rate,
+            "cumulative": None, "runs": 1, "n_samples": 1,
+            "peak_active": lanes, "peak_queue": 2, "valid": False,
+            "note": "queue peaked at 2"}
+
+
+def _good(lanes, rate):
+    return {"ts": 1, "kind": "sweep", "lanes": lanes, "lane_med": rate,
+            "cumulative": rate * lanes, "runs": 1, "n_samples": 1,
+            "peak_active": lanes, "peak_queue": 0, "valid": True,
+            "note": None, "vram_used_gib": 10.0}
+
+
+def test_only_invalid_points_cannot_blank_the_widget_line(monkeypatch, tmp_path):
+    # avg_curve KEEPS invalid points and flags them; curve_line FILTERS them out.
+    # So `if not blended` was never the emptiness test the comment claimed: a
+    # curve whose every lane queued passed every guard and wrote a payload with
+    # zero points, flipping the panel to "none for this model yet".
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    os.makedirs(omabench.CURVES_DIR, exist_ok=True)
+    good = "M|1700000000|2|8 0|1 535 535|2 349 697"
+    cfile = os.path.join(omabench.CURVES_DIR, "m.txt")
+    io.open(cfile, "w").write(good + "\n")
+    blended = omabench.avg_curve([_queued(1, 120.0), _queued(2, 90.0)])
+    assert blended, "if the blend were empty this test would prove nothing"
+    assert not omabench._emittable(blended), "nothing here should be displayable"
+    monkeypatch.setattr(omabench, "shape", lambda *a, **k: {
+        "name": "M", "backend": "basalt", "parallel": 4, "max_context": 100})
+    monkeypatch.setattr(omabench, "engine_state", lambda *a, **k: {
+        "total_slots": 4, "vram_used_gib": 1.0, "vram_total_gib": 2.0})
+    monkeypatch.setattr(omabench, "combined_curve",
+                        lambda *a, **k: [_queued(1, 120.0),
+                                         _queued(2, 90.0)])
+    rc = omabench.cmd_curve(argparse.Namespace(url="http://127.0.0.1:9",
+                                               min_ratio=0.7, refresh=True))
+    assert io.open(cfile).read().strip() == good, (
+        "a curve of only queued points blanked the file the panel renders")
+    assert rc != 0
+
+
+def test_export_curve_refuses_an_empty_payload_rather_than_writing_it(tmp_path):
+    # The rule lives next to the write, so no caller can forget it the way both
+    # round-1 callers did.
+    curves = str(tmp_path / "curves")
+    with pytest.raises(omabench.EmptyCurve):
+        omabench.export_curve("M", [_queued(1)], curves_dir=curves)
+    assert not os.path.exists(os.path.join(curves, "m.txt"))
+
+
+def test_sweep_leaves_a_good_curve_alone_when_every_batch_queues(monkeypatch,
+                                                                  tmp_path):
+    # The per-lane export runs unattended mid-sweep and had NO guard at all.
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    os.makedirs(omabench.CURVES_DIR, exist_ok=True)
+    good = "M|1700000000|2|4 0|1 535 535|2 349 697"
+    cfile = os.path.join(omabench.CURVES_DIR, "m.txt")
+    io.open(cfile, "w").write(good + "\n")
+    monkeypatch.setattr(omabench, "shape", lambda *a, **k: {
+        "name": "M", "backend": "basalt", "parallel": 4, "max_context": 100})
+    monkeypatch.setattr(omabench, "engine_state", lambda *a, **k: {
+        "total_slots": 4, "vram_used_gib": 1.0, "vram_total_gib": 2.0})
+    monkeypatch.setattr(omabench, "wait_idle", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(omabench, "door_connections", lambda *a: 0)
+    monkeypatch.setattr(omabench, "run_batch", lambda *a, **k: _queued(1))
+    omabench.cmd_sweep(argparse.Namespace(
+        url="http://127.0.0.1:9", model="m", lanes="1", runs=1, tokens=8,
+        temperature=0.0, timeout=5, wait=1, no_metrics=True, min_ratio=0.7))
+    assert io.open(cfile).read().strip() == good, (
+        "one queued batch erased the curve the widget is showing")
+
+
+def test_watch_survives_one_failed_scrape(monkeypatch, tmp_path, capsys):
+    # Removing the blanket `except Exception` from scrape_requests was right for
+    # a ringless backend, but the loop needs a transport catch or a 120-minute
+    # capture dies at minute 4 with a traceback and never prints its summary.
+    _sandbox(monkeypatch, tmp_path)
+    monkeypatch.setattr(omabench, "shape", lambda *a, **k: {
+        "name": "M", "backend": "basalt", "parallel": 4, "max_context": 100})
+    calls = {"n": 0}
+
+    def flaky(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise TimeoutError("timed out")
+        return (1, 0)
+
+    monkeypatch.setattr(omabench, "watch_once", flaky)
+    rc = omabench.cmd_watch(argparse.Namespace(
+        url="http://127.0.0.1:9", minutes=0.005, interval=0.0, quiet=True))
+    assert calls["n"] >= 3, "the loop stopped at the first failure"
+    assert rc == 0
+    assert "scrape failed" in capsys.readouterr().out
+
+
+def test_a_profile_that_cannot_be_read_is_not_no_measurements(monkeypatch,
+                                                               tmp_path):
+    # Absent is a fact about history; EACCES is a fact about permissions. Reading
+    # the second as the first made `report` say "run sweep first" about data the
+    # owner still holds, and let `sweep` overwrite it.
+    _sandbox(monkeypatch, tmp_path)
+    sh = {"name": "M", "max_context": 100, "parallel": 4}
+    path = tmp_path / "profiles" / "m-ctx100-slots4.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"ctx": 100, "slots": 4,
+                                "curve": [_good(1, 535.0)]}))
+    os.chmod(path, 0)
+    try:
+        with pytest.raises(omabench.ProfileUnreadable):
+            omabench.load_profile(sh, slots=4)
+    finally:
+        os.chmod(path, 0o644)
+
+
+def test_main_refuses_an_unreadable_profile_instead_of_printing_no_data(
+        monkeypatch, tmp_path, capsys):
+    _sandbox(monkeypatch, tmp_path)
+    io.open(omabench.MODEL_JSON, "w").write(json.dumps(
+        {"name": "M", "backend": "basalt", "parallel": 4, "max_context": 100}))
+
+    def boom(*a, **k):
+        raise omabench.ProfileUnreadable("profile is not readable")
+
+    # engine_state is stubbed too: this test must not be able to reach :6969.
+    monkeypatch.setattr(omabench, "engine_state", lambda *a, **k: {
+        "total_slots": 4, "vram_used_gib": 1.0, "vram_total_gib": 2.0})
+    monkeypatch.setattr(omabench, "load_profile", boom)
+    rc = omabench.main(["report"])
+    assert rc == 2, "a read failure must not look like an empty history"
+    assert "not readable" in capsys.readouterr().err
+
+
+def test_every_subcommand_applies_the_same_backend_gate(monkeypatch, tmp_path):
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    monkeypatch.setattr(omabench, "shape", lambda *a, **k: {
+        "name": "M", "backend": "sglang", "parallel": 4, "max_context": 100})
+
+    def boom(*a, **k):
+        raise AssertionError("the engine must not be queried after a refusal")
+
+    monkeypatch.setattr(omabench, "engine_state", boom)
+    for argv in (["sweep"], ["report"], ["curve"], ["watch"]):
+        assert omabench.main(argv) == 2, f"{argv[0]} measured an unsupported backend"
+    # and curve --refresh, the one that writes the widget's file, especially
+    assert omabench.main(["curve", "--refresh"]) == 2
+
+
+def test_a_capitalised_backend_is_the_same_runtime(monkeypatch, tmp_path):
+    # Three gates disagreed about case: sweep compared raw and refused the only
+    # command that produces data, while report and watch accepted the boot.
+    sh = omabench.shape({"name": "M", "backend": "Basalt", "parallel": 4})
+    assert sh["backend"] == "basalt"
+    assert omabench._refuse_unsupported(sh, "sweep") is None
+
+
+def test_refusal_message_survives_a_shape_without_a_backend():
+    # The guard tested .get() and printed sh[...]: a KeyError instead of a
+    # refusal, for exactly the malformed input the guard exists to reject.
+    assert omabench._refuse_unsupported({"name": "x"}, "curve") == 2
+
+
+def test_a_sweep_that_measured_nothing_does_not_report_success(monkeypatch,
+                                                               tmp_path):
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    io.open(omabench.MODEL_JSON, "w").write(json.dumps(
+        {"name": "M", "backend": "basalt", "parallel": 4, "max_context": 100}))
+    monkeypatch.setattr(omabench, "engine_state", lambda *a, **k: {
+        "total_slots": 4, "vram_used_gib": 1.0, "vram_total_gib": 2.0})
+    monkeypatch.setattr(omabench, "wait_idle",
+                        lambda *a, **k: (False, "engine busy"))
+    monkeypatch.setattr(omabench, "run_batch", lambda *a, **k: pytest.fail(
+        "run_batch fired while the gate was shut"))
+    rc = omabench.cmd_sweep(argparse.Namespace(
+        url="http://127.0.0.1:9", model="m", lanes="1,2", runs=2, tokens=8,
+        temperature=0.0, timeout=5, wait=1, no_metrics=True, min_ratio=0.7))
+    assert rc != 0, "nothing was measured, nothing was written, exit said success"
+
+
+def test_sweep_refuses_a_slotless_boot_before_generating_load(monkeypatch,
+                                                              tmp_path):
+    # sweep accepted a slotless boot, spent GPU minutes, wrote *-slotsNone.json,
+    # and then `curve` refused to export it.
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    monkeypatch.setattr(omabench, "shape", lambda *a, **k: {
+        "name": "M", "backend": "basalt", "parallel": None, "max_context": 100})
+    monkeypatch.setattr(omabench, "engine_state", lambda *a, **k: {
+        "total_slots": None, "vram_used_gib": 1.0, "vram_total_gib": 2.0})
+    monkeypatch.setattr(omabench, "run_batch", lambda *a, **k: pytest.fail(
+        "load was generated for a boot that cannot be attributed"))
+    rc = omabench.cmd_sweep(argparse.Namespace(
+        url="http://127.0.0.1:9", model="m", lanes=None, runs=1, tokens=8,
+        temperature=0.0, timeout=5, wait=1, no_metrics=True, min_ratio=0.7))
+    assert rc == 2
+
+
+def test_a_point_aggregates_counters_and_peaks_not_run_one(monkeypatch, tmp_path):
+    # dict(runs[0]) left wall_s / tokens / ok / failed / vram_used_gib inheriting
+    # the first batch: one JSON object reporting ok=2 beside n_samples=4.
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    n = {"i": 0}
+
+    def two(url, model, backend, lanes, tokens, temperature, timeout, **k):
+        n["i"] += 1
+        p = _good(1, 100.0 * n["i"])
+        p.update({"wall_s": 2.1 * n["i"], "tokens": 16 * n["i"], "ok": 2,
+                  "failed": n["i"], "vram_used_gib": 60.0 * n["i"],
+                  "peak_active": lanes, "peak_queue": n["i"],
+                  "lane_min": 100.0, "lane_max": 100.0, "ttft_med": 1.0,
+                  "engine_slots": 4, "requests": 2})
+        return p
+
+    monkeypatch.setattr(omabench, "shape", lambda *a, **k: {
+        "name": "M", "backend": "basalt", "parallel": 4, "max_context": 100})
+    monkeypatch.setattr(omabench, "engine_state", lambda *a, **k: {
+        "total_slots": 4, "vram_used_gib": 1.0, "vram_total_gib": 2.0})
+    monkeypatch.setattr(omabench, "wait_idle", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(omabench, "door_connections", lambda *a: 0)
+    monkeypatch.setattr(omabench, "run_batch", two)
+    omabench.cmd_sweep(argparse.Namespace(
+        url="http://127.0.0.1:9", model="m", lanes="1", runs=2, tokens=8,
+        temperature=0.0, timeout=5, wait=1, no_metrics=True, min_ratio=0.7))
+    pt = omabench.load_profile(omabench.shape(), slots=4)["curve"][0]
+    assert pt["ok"] == 4, "ok counted one batch while n_samples counted two"
+    assert pt["failed"] == 3, "a point claimed zero failures while noting a queue"
+    assert pt["tokens"] == 48
+    assert pt["vram_used_gib"] == 120.0, "a peak inherited run 1 instead of the max"
+    assert pt["wall_s"] == pytest.approx(3.15), \
+        "one-batch scalars should follow the median rule"
+
+
+def test_two_corrupt_reads_in_one_second_park_two_copies(monkeypatch, tmp_path):
+    # Parking exists to preserve bytes we cannot read; os.replace onto a name
+    # built from second-resolution time silently discarded the first copy.
+    _sandbox(monkeypatch, tmp_path)
+    sh = {"name": "M", "max_context": 100, "parallel": 4}
+    path = tmp_path / "profiles" / "m-ctx100-slots4.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(omabench.time, "time", lambda: 1700000000.0)
+    for gen in (b"GENERATION-ONE{{{", b"GENERATION-TWO{{{"):
+        path.write_bytes(gen)
+        omabench.load_profile(sh, slots=4)
+    parked = sorted(f.name for f in path.parent.iterdir() if ".corrupt-" in f.name)
+    assert len(parked) == 2, f"one generation was silently overwritten: {parked}"
+    bodies = [io.open(path.parent / n, "rb").read() for n in parked]
+    assert b"GENERATION-ONE{{{" in b"".join(bodies)
+
+
+def test_svg_legend_advertises_only_marks_it_actually_drew():
+    svg = omabench.render_svg([_good(1, 500.0), _queued(2, None)], 0, "legend")
+    assert "queued" not in svg, (
+        "the legend promises a red-diamond series the plot contains none of")
+    assert omabench.RED not in svg
+
+
+def test_a_curve_with_no_rates_says_so_instead_of_faking_an_axis():
+    # The old fallback invented a 1.0 scale: gridlines labelled 0 and 1 tok/s
+    # around an empty plot, indistinguishable from a very slow model.
+    svg = omabench.render_svg([_queued(1, None)], 0, "empty")
+    assert "no data" in svg, "a chart with nothing in it should say so"
+    svg = omabench.render_svg([{"ts": 1, "kind": "sweep", "lanes": 1,
+                                "lane_med": None, "cumulative": None,
+                                "valid": True, "n_samples": 1}], 0, "rateless")
+    assert "no data" in svg

@@ -52,7 +52,11 @@ def shape(model_json=None):
             model_json = json.load(fh)
     return {
         "name": model_json.get("name") or os.path.basename(model_json.get("model", "")),
-        "backend": model_json.get("backend", "llama"),
+        # Case-normalised once here: monitor.sh lowercases this field, cardmode
+        # lowercases it, and three separate gates in this file disagreed about
+        # whether to. Comparing raw meant the same boot was measurable to one
+        # subcommand and refused by another.
+        "backend": (model_json.get("backend") or "llama").lower(),
         "max_context": model_json.get("max_context"),
         "kv": model_json.get("kv"),
         "spec_window": model_json.get("spec_window"),
@@ -69,6 +73,10 @@ def profile_name(shape_, slots=None):
 def profile_path(shape_, slots=None):
     return os.path.join(STATE_DIR, profile_name(shape_, slots))
 
+class ProfileUnreadable(RuntimeError):
+    """A profile that exists but cannot be parsed is not the same as none."""
+
+
 def load_profile(shape_, slots=None, path=None):
     path = path or profile_path(shape_, slots)
     prof = {}
@@ -82,17 +90,38 @@ def load_profile(shape_, slots=None, path=None):
             # measured history without a sound. Park the unreadable file and
             # start from empty, loudly.
             parked = "%s.corrupt-%d" % (path, int(time.time()))
+            bump = 0
+            while os.path.exists(parked):
+                # Parking exists to preserve bytes we cannot read. Replacing a
+                # same-second second-generation park discarded the first copy
+                # silently, and nothing ever prunes parked files, so the
+                # timestamp was the only uniqueness mechanism there was.
+                bump += 1
+                parked = "%s.corrupt-%d-%d" % (path, int(time.time()), bump)
             try:
                 os.replace(path, parked)
                 where = "moved aside to %s" % parked
+            except FileNotFoundError:
+                where = ("already moved by a concurrent run; the file is gone "
+                         "and nothing of ours was overwritten")
             except OSError as move_exc:
                 where = "LEFT IN PLACE, move failed: %s" % move_exc
             print("profile %s is not readable JSON (%s); %s. Continuing with an "
                   "empty curve so nothing is credited to a file we cannot read."
                   % (path, exc, where), file=sys.stderr)
             prof = {}
-        except OSError:
-            prof = {}          # genuinely absent/unreadable file: no data yet
+        except FileNotFoundError:
+            prof = {}          # genuinely absent: no measurements yet
+        except OSError as exc:
+            # Present but unreadable: permissions, an ACL, a symlink loop, a
+            # stale mount. Collapsing these into "no data yet" made `report`
+            # announce "run sweep first" about history the owner still holds,
+            # and let `sweep` build a fresh ladder against an empty baseline and
+            # then save over it. Absent and unreadable are different facts.
+            raise ProfileUnreadable(
+                "profile %s exists but cannot be read (%s). Refusing to treat "
+                "it as empty: a save would then replace history we could not "
+                "read. Fix the permissions or move the file aside." % (path, exc))
     prof.setdefault("identity", {})
     prof["identity"].update(shape_)
     prof.setdefault("curve", [])
@@ -411,19 +440,24 @@ def _refuse_unsupported(sh, what):
     """One gate for all four subcommands. report and curve read the engine too,
     and a refusal that lives only on the two load paths still lets someone
     print a table and an SVG for a runtime this tool says it cannot measure."""
-    if (sh.get("backend") or "").lower() not in SUPPORTED:
+    be = sh.get("backend")
+    if (be or "").lower() not in SUPPORTED:
+        # Tested and printed from the same value: reading .get() for the test
+        # and sh[...] for the message raised KeyError instead of refusing.
         print(f"{what} supports basalt and llama.cpp-family only; backend is "
-              f"{sh['backend']!r}. The server was not touched.")
+              f"{be!r}. The server was not touched.")
         return 2
     return None
 
 
 def cmd_sweep(args):
     sh = shape()
-    if sh["backend"] not in SUPPORTED:
-        print(f"refusing: backend {sh['backend']!r} is not supported yet "
-              f"(basalt and llama.cpp-family only). The server was not touched.")
-        return 2
+    stop = _refuse_unsupported(sh, "sweep")
+    if stop:
+        # Was an inline, case-SENSITIVE comparison, so a model.json carrying
+        # "Basalt" refused the one command that produces data while report and
+        # watch accepted the same runtime.
+        return stop
     if not (sh.get("name") or "").strip():
         print("refusing: model.json reports no model name, so no measurement "
               "made here could ever be attributed to a model. The server was "
@@ -434,17 +468,27 @@ def cmd_sweep(args):
         print(f"engine at {args.url} is not answering — nothing measured")
         return 1
     slots = st.get("total_slots") or sh.get("parallel")
+    if slots is None:
+        # Before any load is generated. Measuring a slotless boot wrote a
+        # *-slotsNone.json that `curve` then refused to export: GPU minutes
+        # spent, widget still empty, and the lane ladder had no upper bound.
+        print("refusing: neither /props nor model.json reports a booted slot "
+              "count, so no measurement here could be attributed to a boot "
+              "shape. The server was not touched.")
+        return 2
     print(f"target {args.url}  model {sh['name']}  backend {sh['backend']}  "
           f"booted slots {slots}")
     prof = load_profile(sh, slots=slots)
     print(f"profile {profile_path(sh, slots)}")
 
+    measured_any, skipped = 0, 0
     for lanes in ladder(args.lanes, slots):
         runs = []
         for run_i in range(args.runs):
             ok, why = wait_idle(args.url, sh["backend"], wait=args.wait)
             if not ok:
                 print(f"  lanes {lanes} run {run_i + 1}: SKIPPED — {why}")
+                skipped += 1
                 continue
             runs.append(run_batch(args.url, args.model, sh["backend"], lanes,
                                   args.tokens, args.temperature, args.timeout,
@@ -475,7 +519,22 @@ def cmd_sweep(args):
         # so four runs of evidence are not outvoted by three passive requests.
         ok_counts = [r.get("ok") for r in runs if isinstance(r.get("ok"), int)]
         point["n_samples"] = sum(ok_counts) if ok_counts else len(runs)
+        # Peaks are peaks: same max rule as the queue peak. vram_used_gib comes
+        # from the same sampler and was still inheriting run 1.
+        for key in ("peak_active", "peak_queue", "vram_used_gib"):
+            vals = [r.get(key) for r in runs if r.get(key) is not None]
+            point[key] = max(vals) if vals else None
+        # Scalars describing one batch keep the median rule the rates use;
+        # counters describing the whole point sum. Leaving them on runs[0] gave a
+        # point that reported `ok: 2, failed: 0` beside `runs: 2, n_samples: 4`,
+        # one JSON object contradicting itself.
+        vals = [r.get("wall_s") for r in runs if r.get("wall_s") is not None]
+        point["wall_s"] = statistics.median(vals) if vals else None
+        for key in ("tokens", "ok", "failed"):
+            vals = [r.get(key) for r in runs if isinstance(r.get(key), int)]
+            point[key] = sum(vals) if vals else 0
         point["requests"] = None            # keep the profile small
+        measured_any += 1
         prof["curve"].append(point)
         flag = "" if point["valid"] else "   ← INVALID: " + (point["note"] or "")
         print(f"  lanes {lanes:>2}  per-lane {point['lane_med'] or 0:6.1f} tok/s  "
@@ -493,6 +552,12 @@ def cmd_sweep(args):
         try:
             blended = avg_curve(prof["curve"])
             export_curve(sh.get("name"), blended, knee(blended, args.min_ratio))
+        except EmptyCurve:
+            # The usual cause is the first lane of a fresh boot shape: nothing
+            # valid has been measured yet, so there is no payload. The panel
+            # keeps the previous curve rather than blanking mid-sweep.
+            print("    note: nothing displayable yet — the widget's curve file "
+                  "is left as it was; it updates once a valid lane exists")
         except OSError as exc:
             print(f"    note: curve export failed ({exc}) — sweep continues; "
                   f"run `omabench.py curve --refresh` later")
@@ -507,6 +572,14 @@ def cmd_sweep(args):
         # cannot tell "too few points" from "knee is at lane 1".
         print("\nno knee yet — too few valid points to advise; rerun with "
               f"--lanes 1,{slots} on an idle engine")
+    if not measured_any:
+        # Every other "the server was not touched" outcome got its own exit code
+        # this round; this one — zero batches fired, nothing written — still said
+        # "next: report" and exited 0, so `sweep && curve --refresh` would
+        # happily publish last month's numbers.
+        print(f"\nmeasured nothing — {skipped} run(s) skipped because the engine "
+              f"never went idle. Nothing was written.", file=sys.stderr)
+        return 3
     print("next: omabench.py report")
     return 0
 
@@ -564,6 +637,26 @@ def avg_curve(curve):
                     "measured": measured, "valid": valid})
     return out
 
+class EmptyCurve(RuntimeError):
+    """Raised instead of writing a widget line that carries no points."""
+
+
+def _emittable(points):
+    """The ONE predicate for "this point belongs on the widget's line".
+
+    curve_line filters invalid points out; avg_curve keeps them and merely flags
+    them. With two predicates, a curve whose every lane queued produced a
+    non-empty `blended` (so every emptiness guard I wrote passed) and an empty
+    exported payload: the panel's card flipped to "none for this model yet" over
+    measurements that were still intact in the profile. Both the guard and the
+    renderer ask this function now.
+    """
+    return sorted((p for p in points
+                   if p.get("kind") in ("sweep", "avg") and p.get("valid", True)
+                   and p.get("lanes") and p.get("lane_med")),
+                  key=lambda p: p["lanes"])
+
+
 def export_curve(model_name, points, knee_lane=None, curves_dir=None):
     """Slug-named so the panel can `tail` it without knowing about profiles.
 
@@ -576,6 +669,12 @@ def export_curve(model_name, points, knee_lane=None, curves_dir=None):
     if not (model_name or "").strip():
         raise ValueError("export_curve: blank model name; refusing to write "
                          "a curve that no panel could ever display")
+    if not _emittable(points):
+        # The rule lives here, next to the write, rather than in each caller:
+        # every caller that forgot it blanked the file the panel renders.
+        raise EmptyCurve("export_curve: no displayable points for %r "
+                         "(every point is invalid or rateless); the existing "
+                         "curve file is left exactly as it was" % (model_name,))
     curves_dir = CURVES_DIR if curves_dir is None else curves_dir
     os.makedirs(curves_dir, exist_ok=True)
     path = os.path.join(curves_dir, slug(model_name) + ".txt")
@@ -664,8 +763,21 @@ def cmd_watch(args):
     print(f"passive capture {args.minutes:.0f} min from {args.url} → {path}  "
           f"(model {sh['name']}) — no load generated")
     while time.time() < t_start + args.minutes * 60:
-        w, m = watch_once(args.url, sh["backend"], sh, seen, path,
-                          first_pass=not seen)
+        try:
+            w, m = watch_once(args.url, sh["backend"], sh, seen, path,
+                              first_pass=not seen)
+        except Exception as exc:
+            # One slow or truncated /metrics read must cost one sample, not the
+            # remaining minutes. Removing the old blanket `except Exception` from
+            # scrape_requests was right (a ringless backend must not report a
+            # healthy zero) but the loop needed a transport-level catch, or a
+            # 120-minute capture died at minute 4 with a traceback and never
+            # printed the summary that tells you the file exists.
+            misses += 1
+            print(f"  {int(time.time() - t_start)}s: scrape failed ({exc!r}) "
+                  f"— continuing", flush=True)
+            time.sleep(args.interval)
+            continue
         lines += w
         misses += m
         if not args.quiet:
@@ -785,21 +897,20 @@ def render_svg(curve, knee_lane=None, title=""):
     parts.append(f'<text x="{PAD_L}" y="22" fill="#e8ecf3" font-size="15" '
                  f'font-weight="600">{_t(title)} — decode speed vs concurrency'
                  f'</text>')
-    if not measured and not observed:
+    xs = [p["lanes"] for p in pts]
+    ys = [v for p in measured for v in (p.get("lane_med"), p.get("cumulative")) if v]
+    ys += [p["lane_med"] for p in observed if p.get("lane_med")]
+    if not ys:
+        # Nothing carries a rate: no series at all, or a measured curve whose
+        # every point was rateless. The previous fallback invented a 1.0 scale
+        # and drew gridlines labelled 0 and 1 tok/s with no marks — a chart that
+        # looks alive and makes the reader guess whether the model is dead or the
+        # measurement is missing. Say the true thing instead of drawing it.
         parts.append(f'<text x="{SVG_W//2 - 60}" y="{SVG_H//2}" fill="{GREY}" '
                      f'font-size="14">no data — run sweep</text>')
         parts.append("</svg>")
         return "".join(parts)
-
-    xs = [p["lanes"] for p in pts]
-    ys = [v for p in measured for v in (p.get("lane_med"), p.get("cumulative")) if v]
-    ys += [p["lane_med"] for p in observed if p.get("lane_med")]
     x_min, x_max = 1, max(xs)
-    if not ys:
-        # Every plotted point lacked a rate. Reachable only through a curve that
-        # predates the rateless-is-invalid rule above; render the frame rather
-        # than raising, because report has already printed its table by now.
-        ys = [1.0]
     y_max = max(ys) * 1.1
 
     def sx(lanes):
@@ -864,7 +975,11 @@ def render_svg(curve, knee_lane=None, title=""):
                     ("line", AMBER, "cumulative (" + solid_kind + ")")]
     if observed:
         entries.append(("ring", GREY, "real traffic (observed)"))
-    if invalid:
+    drawn_invalid = [p for p in invalid if p.get("lane_med")]
+    if drawn_invalid:
+        # Same predicate as the marks loop above. A legend entry is a claim
+        # about the page, and "queued — not concurrency" beside zero diamonds is
+        # a claim about data that was never plotted.
         entries.append(("diamond", RED, "queued — not concurrency"))
     # Spacing follows the entry count so 2 entries are not crammed into a
     # 4-entry grid and 4 entries cannot run off a 900px canvas.
@@ -980,7 +1095,13 @@ def main(argv=None):
     c.set_defaults(fn=cmd_curve)
 
     args = ap.parse_args(argv)
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except ProfileUnreadable as exc:
+        # One handler for every subcommand: the point is that no read path may
+        # quietly proceed as if the user's measurements did not exist.
+        print(str(exc), file=sys.stderr)
+        return 2
 
 CURVES_DIR = os.path.expanduser("~/.config/llama-server/curves")
 
@@ -991,10 +1112,7 @@ def curve_line(model_name, points, knee_lane=None, stamp=None):
     one point per lane carrying both sources. Invalid lanes — a measured batch
     that hit the queue — are excluded; the blend is a view, the profile JSON
     keeps every raw point."""
-    pts = sorted((p for p in points
-                  if p.get("kind") in ("sweep", "avg") and p.get("valid", True)
-                  and p.get("lanes") and p.get("lane_med")),
-                 key=lambda p: p["lanes"])
+    pts = _emittable(points)
     stamp = int(time.time()) if stamp is None else stamp
     toks = "|".join("{:d} {:.0f} {:.0f}".format(
         p["lanes"], p["lane_med"], p.get("cumulative") or p["lane_med"]) for p in pts)
@@ -1011,6 +1129,13 @@ def curve_line(model_name, points, knee_lane=None, stamp=None):
 
 def cmd_curve(args):
     sh = shape()
+    stop = _refuse_unsupported(sh, "curve")
+    if stop:
+        # The docstring of _refuse_unsupported promised a gate on all four
+        # subcommands and this, the one that rewrites the widget's file, had
+        # none: an sglang boot could export a curve for a runtime report refuses
+        # to print a table for.
+        return stop
     if not (sh.get("name") or "").strip():
         # Before engine_state: a nameless identity has nothing to export, and
         # this path must not query the engine for a file it will not write.
@@ -1036,13 +1161,24 @@ def cmd_curve(args):
             print("refusing to touch the widget's curve: this run carries no "
                   "points (engine unreadable, or nothing measured yet). The "
                   "existing file is left exactly as it was.", file=sys.stderr)
-            return 1
+            return 3
         if slots is None:
             print("refusing to touch the widget's curve: the booted slot count "
                   "is unknown, so this curve cannot be attributed to a profile.",
                   file=sys.stderr)
-            return 1
-        print(f"wrote {export_curve(sh.get('name'), blended, kn)}")
+            return 3
+        try:
+            path = export_curve(sh.get("name"), blended, kn)
+        except EmptyCurve as exc:
+            # The payload has to be non-empty, not merely the blend: a curve
+            # whose every lane queued blends to points that all get filtered out
+            # on the way to the file. Exit 3 rather than 1 so a caller chaining
+            # `curve --refresh || alert` can tell "refused, existing file intact"
+            # from "the engine would not answer".
+            print(f"refusing to touch the widget's curve: {exc}",
+                  file=sys.stderr)
+            return 3
+        print(f"wrote {path}")
     return 0
 
 if __name__ == "__main__":
