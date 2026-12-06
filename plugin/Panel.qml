@@ -58,8 +58,12 @@ Panel {
     return plotH - Math.round(plotH * Math.min(v / p, 1.0))
   }
   function loadCurve() {
-    // Same precedence BarWidget uses for the name it displays, so the chart
-    // and the label under it can never describe two different models.
+    // Same precedence omabench.shape() uses to name the curve FILE
+    // (name, else basename of the path), so the chart always matches the file
+    // the tool writes. Not necessarily BarWidget's visible label: when a model
+    // was selected by path but a preset names that same path, the row's label
+    // back-maps through modelOptions while the curve is keyed on the path
+    // basename. The curve/file pairing stays correct; only the label differs.
     // Mirror omabench.shape(), which falls back to os.path.basename of the
     // model path. s.currentModel carries monitor.sh's `model=` value, which is
     // a full PATH when a model was selected by path rather than by preset name;
@@ -98,6 +102,12 @@ Panel {
       return ""
     }
     var hrs = Math.round((Date.now() / 1000 - stamp) / 3600)
+    if (hrs < -1) {
+      // Clock skew, or a stamp in milliseconds. Saying "just now" here would
+      // assert freshness for a curve that may be years old, which is the one
+      // thing worse than no age.
+      return " · clock skew?"
+    }
     if (hrs < 1) {
       return " · just now"
     }
@@ -106,6 +116,10 @@ Panel {
     }
     return " · " + Math.round(hrs / 24) + "d ago"
   }
+
+  // Set when a curve file was read but refused (name mismatch). Surfaced in the
+  // caption so a wrong rejection cannot be mistaken for "never swept".
+  property string curveRejectedName: ""
 
   property bool curvePreviewWanted: false
 
@@ -562,13 +576,17 @@ Panel {
           timeout: 0
           padding: Style.spacing.controlPaddingX
           // Every installed ToolTip style (Basic/Fusion/Material/Imagine/
-          // Universal) sets CloseOnEscape | CloseOnPressOutsideParent, which
-          // lets a press elsewhere in the panel hide this card while the pointer
-          // is still on the Model row — and onHovered writes only on the edges,
-          // so nothing re-shows it until the pointer leaves and returns. The
-          // hover binding owns this card's lifetime entirely; the auto-close
-          // policies can only subtract behaviour here. 0 == Popup.NoAutoClose.
-          closePolicy: 0
+          // Universal/FluentWinUI3) sets CloseOnEscape |
+          // CloseOnPressOutsideParent | CloseOnReleaseOutsideParent, so a press
+          // elsewhere in the panel hid this card while the pointer was still on
+          // the Model row — and onHovered writes only on the edges, so nothing
+          // re-showed it until the pointer left and returned. The hover binding
+          // owns this card's lifetime entirely; the auto-close policies only
+          // subtract behaviour here. (Escape was already unreachable: the shell's
+          // PanelKeyCatcher consumes it at Keys.BeforeItem and closes the panel.)
+          // Named form, as the shell itself does in
+          // plugins/panels/elsewhen/DaylightStrip.qml under the same imports.
+          closePolicy: Popup.NoAutoClose
           visible: root.curvePreviewWanted
 
           property int chartW: Style.space(230)
@@ -616,7 +634,16 @@ Panel {
             Text {
               id: curveCaption
               width: parent.width
-              elide: Text.ElideRight
+              // Wrapped, not elided. The card is Style.space(230) wide and the
+              // caption is monospace at Style.font.bodySmall: ~33 characters at
+              // the live theme's font scale, and a full line ("tok/s per lane ·
+              // 24 lane samples + 137 observations · knee at 4 · 3h ago") is 70+.
+              // ElideRight cut the right half, which is precisely where the knee
+              // and the age live, so the staleness warning this line exists to
+              // give was never on screen. Wrapping is safe for the card's height
+              // because contentItem's implicitHeight derives from this item's
+              // height, so the card grows to fit.
+              wrapMode: Text.WordWrap
               // Provenance is printed because the curve is a blend of a gated
               // sweep and inferred real traffic — a reader is entitled to know
               // which of the two is carrying a given lane.
@@ -630,7 +657,10 @@ Panel {
                       + " observations"
                       + (root.speedCurve.knee > 0 ? " · knee at " + root.speedCurve.knee : "")
                       + root.curveAge(root.speedCurve.stamp)
-                    : "speed curve: none for this model yet — run omabench.py sweep"
+                    : (root.curveRejectedName !== ""
+                       ? "curve file names " + root.curveRejectedName
+                         + " — not this model; re-run omabench.py sweep"
+                       : "speed curve: none for this model yet — run omabench.py sweep")
               color: Commons.Color.tooltip.text
               opacity: root.speedCurve.present ? 0.75 : 0.5
               font.family: Style.font.family
@@ -1195,9 +1225,14 @@ Panel {
       waitForEnd: true
       onStreamFinished: {
         // A tail started for the previous resident model must not paint this
-        // model's slot. Bounded and self-healing: the 2s tick tails the correct
-        // file on the next cycle.
+        // model's slot -- and the payload already on screen belongs to that old
+        // tail too. Returning without clearing it left the previous model's
+        // tok/s, knee and counts plotted under the NEW model's row for up to one
+        // 2s tick: the same wrong attribution this guard exists to prevent, just
+        // arriving from the other direction.
         if (curveProc.startedSlug !== root.curveSlugNow) {
+          root.speedCurve = ({present: false, name: curveProc.startedSlug,
+                              knee: 0, nSweep: 0, nObs: 0, pts: [], stamp: 0})
           return
         }
         var line = String(text || "").trim()
@@ -1208,20 +1243,34 @@ Panel {
         }
         // fields: name | stamp | knee | "n_sweep n_obs" | "lane rate cum" [ | … ]
         var f = line.split("|")
-        // Cross-check the name the exporter wrote into field 0 against the file
-        // we actually asked for. Both sides key the filename on a slug, and two
-        // models chosen by PATH can share a basename: /models/a/qwen.gguf and
-        // /models/b/qwen.gguf both slug to qwen-gguf, so the wrong model's curve
-        // can arrive under the right filename. Before the basename fallback that
-        // case honestly showed "none for this model yet"; after it, without this
-        // check, it would show someone else's curve, knee and provenance as if
-        // they described the resident model. Discarding the line restores the
-        // honest hint, and the next 2s tick re-reads the right file.
+        // Reject a curve file whose embedded name does not match the file it is
+        // stored in: a manual copy or rename, a hand-edit, a non-omabench writer,
+        // or a pre-7519659 file whose unsanitised name carried a "|". The
+        // exporter derives the filename and field 0 from the same string
+        // (omabench.py: export_curve -> slug(model_name) + ".txt" and curve_line
+        // (model_name, ...)), so this comparison is true for every file omabench
+        // itself writes and cannot fire on one.
+        //
+        // It therefore does NOT solve the basename-collision case: two models
+        // chosen by PATH whose files share a basename carry the IDENTICAL name
+        // string, their slugs are equal, and the last writer wins the one shared
+        // file. Real cross-model safety needs a discriminator the file name
+        // throws away (boot shape, or the full model path) inside the line, and
+        // that is a format change on both sides, deliberately not attempted in a
+        // pass where nothing can be rendered to check it.
         if (root.curveSlug(f[0] || "") !== root.curveSlugNow) {
+          // A rejection has to look different from an un-swept model, or a false
+          // positive here is indistinguishable from "go run sweep" forever, with
+          // no error anywhere. The name is kept for the caption and the console.
+          root.curveRejectedName = f[0] || "(unnamed)"
+          console.warn("omallama curve: " + root.curveSlugNow + ".txt contains a "
+                       + "curve for " + root.curveRejectedName
+                       + "; refusing to display it as this model's")
           root.speedCurve = ({present: false, name: f[0] || "",
                               knee: 0, nSweep: 0, nObs: 0, pts: [], stamp: 0})
           return
         }
+        root.curveRejectedName = ""
         var pts = []
         for (var i = 4; i < f.length; i++) {
           var t = f[i].trim().split(/\s+/)
