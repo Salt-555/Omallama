@@ -475,3 +475,39 @@ def test_no_usable_read_is_still_exit_2_and_prints_nothing(capsys, monkeypatch):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "could not decide" in captured.err
+
+
+def test_mode_vram_reserve_applies_only_to_declaring_mode(tmp_path):
+    modes = tmp_path / "modes.json"
+    modes.write_text(json.dumps({
+        "modes": {
+            "llm": {"preset": "Flash-Next"},
+            "gen": {"preset": "Qwen4", "lanes": 6, "vram_reserve_gib": 66},
+        }
+    }))
+    m_gen = tmp_path / "model_gen.json"
+    m_gen.write_text(json.dumps({"name": "Qwen4"}))
+    m_llm = tmp_path / "model_llm.json"
+    m_llm.write_text(json.dumps({"name": "Flash-Next"}))
+
+    res_gen, mode_gen = omacap.active_mode_reserve_bytes(str(m_gen), str(modes))
+    assert mode_gen == "gen" and res_gen == 66 * (2 ** 30)
+
+    res_llm, mode_llm = omacap.active_mode_reserve_bytes(str(m_llm), str(modes))
+    assert mode_llm is None and res_llm == 0
+
+    # With 70 GiB free, 6 booted lanes, 1 GiB/lane: full card = 76 lanes,
+    # gen mode with 66 GiB reserve = 10 lanes.
+    gib = 2 ** 30
+    metrics = {
+        "engine": {"kv": "int8", "max_context": 262144, "vram_free_mib": 70 * 1024},
+        "live": {"slots": {"total": 6}},
+        "hardware": {"gpus": [{
+            "mem_total": 96 * gib,
+            "mem_used": 26 * gib,
+            "vram_parts": {"kv": 6 * gib},
+        }]},
+    }
+    assert omacap.feasible_lanes(metrics, reserve_bytes=0)["fit_lanes"] == 76
+    assert omacap.feasible_lanes(metrics, reserve_bytes=res_gen)["fit_lanes"] == 10
+

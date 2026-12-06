@@ -41,6 +41,7 @@ no network; `capacity()` is the only thing that touches the wire.
 
 import argparse
 import json
+import os
 import sys
 import time
 
@@ -240,34 +241,43 @@ def model_note(metrics):
     return "; ".join(bits) or "unknown model"
 
 
-def feasible_lanes(metrics, min_lanes=1):
+MODES_JSON = os.path.expanduser("~/.config/llama-server/modes.json")
+
+
+def active_mode_reserve_bytes(model_json=None, modes_json=None):
+    """If the currently loaded model belongs to a mode in modes.json that
+    declares `vram_reserve_gib` (e.g. `modes.gen` reserving VRAM for ComfyUI/H3),
+    return (reserve_bytes, mode_name). Otherwise (0, None)."""
+    mpath = model_json or omabench.MODEL_JSON
+    jpath = modes_json or MODES_JSON
+    try:
+        with open(mpath) as fh:
+            cur_name = omabench.canonical_model_name((json.load(fh) or {}).get("name") or "")
+        if not cur_name:
+            return 0, None
+        with open(jpath) as fh:
+            modes = (json.load(fh) or {}).get("modes") or {}
+    except Exception:
+        return 0, None
+    for mname, mcfg in modes.items():
+        if not isinstance(mcfg, dict):
+            continue
+        pname = omabench.canonical_model_name(mcfg.get("preset") or "")
+        if pname and pname == cur_name:
+            rg = _num(mcfg.get("vram_reserve_gib"))
+            if rg is not None and rg > 0:
+                return int(rg * (2 ** 30)), mname
+    return 0, None
+
+
+def feasible_lanes(metrics, min_lanes=1, reserve_bytes=0):
     """How many FULL-CONTEXT lanes this card could host, or None (fail closed).
 
-    fit_lanes = floor(free_bytes / kv_per_lane_bytes) + booted_lanes. The free
-    memory buys ADDITIONAL lanes on top of the ones already booted: their KV is
-    already inside the partition, so counting them again against the same free
-    bytes would double-spend. The result is clamped so it can never come back
-    below `booted_lanes` — the engine is already running that many, and a
-    number that contradicts the running server is a bug, not a measurement.
-
-    min_lanes is only the floor of the range offered to a human: the ladder a
-    person is asked to choose from is always 1..fit_lanes, minimum 1 lane.
-    There is NO minimum-lane policy here and no expert-cache floor carved out
-    of the arithmetic — the tool reports a capacity ceiling, it does not
-    reserve anything and does not decide how few lanes are acceptable.
-
-    Any missing input (per-lane price, conservative free, booted count, or ctx
-    for the "full context" in the headline) -> None. A partial answer about
-    memory is how an over-bootted engine gets started.
-
-    Returns {"per_lane_bytes", "free_bytes", "fit_lanes", "booted_lanes",
-    "ctx", "kv", "model_note"}.
-
-    READ THE MODULE DOCSTRING BEFORE ACTING ON fit_lanes: it is a ceiling on
-    what boots. Spending these bytes can evict MoE experts into PCIe/SSD spill,
-    which costs latency instead of failing loudly. Whether N lanes are worth
-    running is a performance question and this function cannot answer it; the
-    measured answer is omabench.knee.
+    fit_lanes = floor((free_bytes - reserve_bytes) / kv_per_lane_bytes) + booted_lanes.
+    When `reserve_bytes` is 0, the result is clamped so it never falls below
+    `booted_lanes`. When a mode reserves VRAM for a co-resident workload (e.g.
+    ComfyUI H3 in `gen` mode), `fit_lanes` can drop below `booted_lanes` to
+    flag that the current boot is eating into the reserve.
     """
     per_lane = kv_per_lane_bytes(metrics)
     free = free_bytes(metrics)
@@ -276,9 +286,14 @@ def feasible_lanes(metrics, min_lanes=1):
     if per_lane is None or per_lane <= 0 or free is None \
             or booted is None or ctx is None:
         return None
-    extra = free // per_lane if free > 0 else 0
-    fit = max(booted + extra, booted, min_lanes)
-    return {
+    reserve = max(0, int(reserve_bytes or 0))
+    if reserve > 0:
+        avail = free - reserve
+        fit = max(min_lanes, int(booted + (avail // per_lane)))
+    else:
+        extra = free // per_lane if free > 0 else 0
+        fit = max(booted + extra, booted, min_lanes)
+    out = {
         "per_lane_bytes": per_lane,
         "free_bytes": free,
         "fit_lanes": int(fit),
@@ -287,9 +302,12 @@ def feasible_lanes(metrics, min_lanes=1):
         "kv": _engine(metrics).get("kv"),
         "model_note": model_note(metrics),
     }
+    if reserve > 0:
+        out["reserve_bytes"] = reserve
+    return out
 
 
-def capacity(url=DEFAULT_URL, backend="basalt"):
+def capacity(url=DEFAULT_URL, backend="basalt", reserve_bytes=None):
     """Thin I/O wrapper: GET /metrics + /props, then the pure functions.
 
     Never raises. Any transport or shape problem prints the reason to stderr
@@ -319,7 +337,11 @@ def capacity(url=DEFAULT_URL, backend="basalt"):
         # live.slots.total nor engine.batch_slots answered.
         if _slots(metrics) is None and total_slots:
             metrics = _with_slots(metrics, total_slots)
-        result = feasible_lanes(metrics)
+        if reserve_bytes is None:
+            res_b, res_mode = active_mode_reserve_bytes()
+        else:
+            res_b, res_mode = int(reserve_bytes), None
+        result = feasible_lanes(metrics, reserve_bytes=res_b)
         if result is None:
             # Re-run the parts so the refusal can name WHICH input is missing,
             # rather than shrugging at a live server that is mostly answering.
@@ -335,6 +357,8 @@ def capacity(url=DEFAULT_URL, backend="basalt"):
                   % (" and ".join(missing) or "inputs", url), file=sys.stderr)
             return None
         result["kv_per_token_bytes"] = kv_per_token_bytes(metrics, total_slots)
+        if res_mode:
+            result["reserve_mode"] = res_mode
         result["url"] = url
         return result
     except Exception as exc:                    # never let the wire be a crash
