@@ -48,6 +48,25 @@ tools/     measurement: bench-lanes.py, watch-session.py, omabench.py (speed cur
 install.sh installer (never overwrites your existing config)
 ```
 
+### omabench exit codes and backends
+
+`tools/omabench.py` distinguishes "I refused" from "I failed", because it is
+scriptable and because a refusal must never be mistaken for a measurement:
+
+| code | meaning |
+|---|---|
+| 0 | did what was asked |
+| 1 | could not reach the engine, or (for `curve`) a nameless model |
+| 2 | refused before touching anything: unsupported backend, unreadable `model.json` or profile, no booted slot count, or a model name that slugs to nothing |
+| 3 | refused to overwrite an existing artifact with nothing (`curve --refresh`), or (`sweep`) measured nothing because the engine never went idle |
+
+Per backend: `sweep`, `report` and `curve` accept `basalt`, `llama` and `gufo`.
+`watch` is `basalt` only — passive capture reads the per-request ring out of
+basalt's JSON `/metrics`, and the llama.cpp-family `/metrics` is Prometheus text
+with no request identities, so there is nothing to count. Nothing here ever
+restarts or reconfigures the engine, and `sweep` refuses to generate load unless
+the queue door is idle.
+
 ## The llama.cpp builds
 
 The dispatcher routes each model to a build that actually supports its

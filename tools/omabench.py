@@ -1233,8 +1233,10 @@ def main(argv=None):
 CURVES_DIR = os.path.expanduser("~/.config/llama-server/curves")
 
 def curve_line(model_name, points, knee_lane=None, stamp=None):
-    """One-line export the widget tails, mirroring .tps_history so QML parses it
-    without python or JSON:  name|stamp|knee|n_sweep n_obs|lane rate cum[ …]
+    """One-line export the widget tails, so QML parses it without python or
+    JSON (it is not the same shape as .tps_history, which monitor.sh writes one
+    "<epoch> <tps> <tokens>" per line):  name|stamp|knee|n_sweep n_obs|lane rate
+    cum[ …]
     Consumes the BLENDED curve from avg_curve (Design revision decision 3), so
     one point per lane carrying both sources. Invalid lanes — a measured batch
     that hit the queue — are excluded; the blend is a view, the profile JSON
