@@ -733,6 +733,9 @@ def avg_curve(curve):
             # oldest. Without it every entry compares as ts 0 and "newest"
             # silently means "first stored", which is the opposite of the rule.
             "ts": p.get("ts") or 0,
+            # Which boot this point's evidence came from, so the blended point
+            # can still name its own provenance after lanes are pooled.
+            "shapes": list(p.get("shapes") or []),
             "cum": p.get("cumulative"), "lanes": int(lanes)})
     out = []
     for lanes, pts in sorted(by_lane.items()):
@@ -776,11 +779,37 @@ def avg_curve(curve):
                     "cumulative": round(cum, 1), "cumulative_derived": derived,
                     "n": n_sweep + n_obs, "n_sweep": n_sweep, "n_obs": n_obs,
                     "measured": measured, "valid": valid,
+                    # The boots the USED evidence came from, unioned and sorted.
+                    # Derived from `use` rather than every point ever stored on
+                    # this lane, so a lane whose contaminated points were routed
+                    # out of the rate does not still claim their provenance.
+                    "shapes": sorted({s for x in use for s in x["shapes"]}),
                     "n_obs_legacy": n_obs_legacy})
     return out
 
 class EmptyCurve(RuntimeError):
     """Raised instead of writing a widget line that carries no points."""
+
+
+def _enough_evidence(p):
+    """A lane the card draws is a lane with evidence behind it.
+
+    A measured (sweep) point qualifies on its own — a batch run for the purpose
+    is a measurement. A lane whose only evidence is passive traffic needs
+    MIN_OBS_FOR_KNEE ATTESTED observations, the same floor the knee uses, and
+    observations whose model attribution was guessed do not count toward it.
+
+    This used to be guaranteed incidentally: `observations_by_file` set min_n=3
+    per capture file, so no thinner point ever existed. Pooling boots for display
+    (combined_curve, pool_shapes) sets that per-file floor to 1 so three samples
+    spread across three boots are no longer thrown away, which means the floor
+    has to live here, applied to the pooled lane, or one stray request at lane 7
+    draws a lane 7 nobody can defend.
+    """
+    if p.get("measured", True):
+        return True
+    attested = int(p.get("n_obs") or 0) - int(p.get("n_obs_legacy") or 0)
+    return attested >= MIN_OBS_FOR_KNEE
 
 
 def _emittable(points):
@@ -795,7 +824,8 @@ def _emittable(points):
     """
     return sorted((p for p in points
                    if p.get("kind") in ("sweep", "avg") and p.get("valid", True)
-                   and p.get("lanes") and p.get("lane_med")),
+                   and p.get("lanes") and p.get("lane_med")
+                   and _enough_evidence(p)),
                   key=lambda p: p["lanes"])
 
 
@@ -920,12 +950,23 @@ def prune_captures(days=None, now=None):
             pass
     return gone
 
-def watch_once(base, backend, sh, seen, path, first_pass=False):
+def watch_once(base, backend, sh, seen, path, first_pass=False,
+               identity_stale=False):
     """One passive sample. Seeding the id set is the CALLER's business: the
     first pass records nothing but ids, or a capture opens by crediting work that
-    finished before it started."""
+    finished before it started.
+
+    `identity_stale` marks a sample whose model identity could not be re-read
+    (model.json mid-write during a swap, say). Those rows are written as
+    `legacy`, which is the existing "attribution is not attested" flag: they stay
+    on disk as history and are excluded from every curve that ships. Attributing
+    traffic to the last model we were SURE about is how a Qwen4 boot ends up
+    raising Flash-Next's knee."""
     st = engine_state(base, backend)
     tag = {"engine": sh.get("name"), "shape": sh}
+    if identity_stale:
+        tag["identity_stale"] = True
+        tag["legacy"] = True
     with open(path, "a") as fh:
         if st is None:
             fh.write(json.dumps({"kind": "miss", "t": time.time(),
@@ -982,8 +1023,40 @@ def cmd_watch(args):
                 written.add(path)
                 print(f"  rotating capture file → {os.path.basename(path)}",
                       flush=True)
+            # Re-read the model identity on EVERY sample. cmd_watch used to read
+            # model.json once at startup and stamp that on every row for the
+            # whole window, so a capture that spanned a model swap labelled the
+            # new model's traffic with the old model's name — attribution by
+            # stale guess, and worse, an attested one, so it sailed past every
+            # untagged filter and into the shipped curve.
+            try:
+                sh_now = shape()
+            except (ConfigUnreadable, OSError, ValueError) as exc:
+                # A swap mid-write: the file is half-there. Sample anyway, but
+                # as unattributed, so the rows are kept and excluded.
+                sh_now = None
+                print(f"  {int(time.time() - t_start)}s: model.json unreadable "
+                      f"({exc}) — this sample is recorded unattributed",
+                      flush=True)
+            if sh_now is not None and (sh_now.get("backend") or "") != \
+                    (sh.get("backend") or ""):
+                # The per-request ring we read is a basalt feature. A swap to a
+                # different runtime is not a rename; keep sampling and every
+                # remaining minute is a miss.
+                print(f"  backend changed "
+                      f"{sh.get('backend')!r} → {sh_now.get('backend')!r}: this "
+                      f"capture reads {sh.get('backend')}’s request ring and "
+                      f"stops here. Start a new watch after the swap.",
+                      flush=True)
+                break
+            if sh_now is not None and sh_now != sh:
+                print(f"  identity → {sh_now.get('name')} "
+                      f"({sh_now.get('max_context')} ctx, "
+                      f"{sh_now.get('parallel')} slots)", flush=True)
+                sh = sh_now
             w, m = watch_once(args.url, sh["backend"], sh, seen, path,
-                              first_pass=(len(seen) == 0))
+                              first_pass=(len(seen) == 0),
+                              identity_stale=sh_now is None)
         except Exception as exc:
             # One slow or truncated /metrics read must cost one sample, not the
             # remaining minutes. Removing the old blanket `except Exception` from
@@ -1041,6 +1114,11 @@ def observed_curve(reqs, min_n=3):
             continue     # no usable timestamp is not evidence of a lane count
         buckets.setdefault(lanes, []).append(r)
     out = []
+    # Which boot(s) these rows were captured on, taken from the rows rather than
+    # assumed. One observed_curve call is one capture file, which in practice is
+    # one boot, but a capture that spans a restart must say so instead of
+    # claiming the shape it happened to start on.
+    group_shapes = sorted({s for s in (_shape_sig(r.get("shape")) for r in reqs) if s})
     for c, rows in sorted(buckets.items()):
         if len(rows) < min_n:
             continue
@@ -1051,6 +1129,16 @@ def observed_curve(reqs, min_n=3):
         # traffic all the way into a blended point.
         out.append({"kind": "passive", "lanes": c,
                     "lane_med": statistics.median(rates), "n": len(rows),
+                    # Provenance travels WITH the point. The card pools boots for
+                    # display now (Salt's ruling: show every lane ever sampled for
+                    # this model, whatever is booted), so a curve has to be able to
+                    # answer which machine a lane was measured on. Lane 2 on a
+                    # 2-slot boot is not the same physical situation as lane 2 on a
+                    # 4-slot one -- halving the KV pool frees gigabytes for the
+                    # expert cache, which on an MoE model can make the same
+                    # concurrency genuinely faster -- so pooled evidence has to stay
+                    # traceable without being fragmented into per-shape charts.
+                    "shapes": group_shapes,
                     "legacy": any(r.get("legacy") for r in rows)})
     return out
 
@@ -1164,6 +1252,20 @@ def count_untagged(reqs_by_file):
     telling an operator about when a curve comes back smaller than expected."""
     return sum(1 for reqs in reqs_by_file.values() for r in reqs
                if r.get("legacy"))
+
+
+def _shape_sig(shape):
+    """`ctx`x`slots` — a short, stable name for one boot shape, for labelling
+    which boot a curve point was measured on. None/{} -> None, and any field
+    missing renders as `?` rather than 0, because a point from a record that
+    did not say its context length must not read as `0x2`."""
+    if not shape:
+        return None
+    ctx = shape.get("max_context")
+    par = shape.get("parallel")
+    if ctx is None and par is None:
+        return None
+    return "%sx%s" % ("?" if ctx is None else ctx, "?" if par is None else par)
 
 
 def _shape_compatible(rec, shape):
@@ -1322,7 +1424,8 @@ def render_svg(curve, knee_lane=None, title=""):
     parts.append("</svg>")
     return "".join(parts)
 
-def combined_curve(sh, slots=None, include_untagged=False, stats=None):
+def combined_curve(sh, slots=None, include_untagged=False, stats=None,
+                   pool_shapes=True):
     """Sweep points from the model's profile, plus passive observations.
 
     Observations reach here only if they name this model (load_passive). Rows
@@ -1330,9 +1433,30 @@ def combined_curve(sh, slots=None, include_untagged=False, stats=None):
     is `report`'s opt-in and never the widget's: `stats["untagged_excluded"]`
     carries how many were dropped so a caller can say so out loud rather than
     just printing a smaller table.
+
+    `pool_shapes` decides the harder question, and it is Salt's ruling rather
+    than an inference of mine: the card shows every lane this model has ever been
+    sampled at, whatever is booted right now. So observations are filtered by
+    MODEL, not by boot shape, and lanes 3 and 4 stay on the axis when the engine
+    is running two slots. What makes that honest instead of a merger of two
+    machines is provenance: each point carries the shape(s) behind it (see
+    observed_curve, avg_curve, curve_line), and `stats["shapes"]` tallies the
+    rows per boot so a caller can say which lanes are foreign to the live one.
+    With pool_shapes=False this keeps the old strict behaviour, one boot's curve,
+    which `--current-shape` still asks for.
+
+    Pooling also drops the PER-FILE thin-bin floor (min_n=1) and lets the pooled
+    floor in _emittable decide: three observations spread across three boots are
+    three independent samples of that lane, and the old rule threw two of them
+    away for being alone in their file.
     """
     prof = load_profile(sh, slots=slots)
-    raw = load_passive(sh.get("name"), include_untagged=True, shape=sh)
+    cur_sig = _shape_sig({"max_context": sh.get("max_context"),
+                          "parallel": slots or sh.get("parallel")})
+    sweep_pts = [dict(p, shapes=[cur_sig] if cur_sig else [])
+                 for p in prof["curve"]]
+    raw = load_passive(sh.get("name"), include_untagged=True,
+                       shape=None if pool_shapes else sh)
     if stats is not None:
         stats["untagged_excluded"] = (0 if include_untagged
                                       else count_untagged(raw))
@@ -1340,7 +1464,20 @@ def combined_curve(sh, slots=None, include_untagged=False, stats=None):
         raw = {name: [r for r in reqs if not r.get("legacy")]
                for name, reqs in raw.items()}
         raw = {name: reqs for name, reqs in raw.items() if reqs}
-    return merge_curve(prof["curve"], observations_by_file(raw))
+    if stats is not None:
+        # Tallied AFTER the untagged exclusion on purpose. Counting rows that are
+        # about to be dropped told the operator this curve "pools 2 boot shapes"
+        # when one of the two was a November capture that never reaches the card.
+        tally = {}
+        for reqs in raw.values():
+            for r in reqs:
+                sig = _shape_sig(r.get("shape")) or "unknown"
+                tally[sig] = tally.get(sig, 0) + 1
+        stats["shapes"] = tally
+        stats["pooled"] = bool(pool_shapes)
+        stats["current_shape"] = cur_sig
+    return merge_curve(sweep_pts,
+                       observations_by_file(raw, min_n=1 if pool_shapes else 3))
 
 def cmd_report(args):
     sh = shape()
@@ -1353,6 +1490,7 @@ def cmd_report(args):
     merged = combined_curve(sh, slots,
                             include_untagged=getattr(args, "include_untagged",
                                                      False),
+                            pool_shapes=not getattr(args, "current_shape", False),
                             stats=stats)
     if not merged:
         hint = ""
@@ -1463,6 +1601,13 @@ def main(argv=None):
     r.add_argument("--svg", help="output path (default alongside the profile)")
     r.add_argument("--json", action="store_true", help="dump merged points as JSON")
     r.add_argument("--min-ratio", type=float, default=0.5)
+    r.add_argument("--current-shape", action="store_true",
+                   help="restrict observations to the boot shape now running, "
+                        "instead of pooling every boot this model has been "
+                        "sampled on. Pooling is the default because the curve "
+                        "answers 'how does this model scale', which is a "
+                        "question about the model; use this when comparing two "
+                        "shapes against each other.")
     r.add_argument("--include-untagged", action="store_true",
                    help="also use observations from captures that name no model. "
                         "Those rows are attributed to the model being reported on, "
@@ -1474,6 +1619,11 @@ def main(argv=None):
     c.add_argument("--refresh", action="store_true",
                    help="also rewrite the widget's export file")
     c.add_argument("--min-ratio", type=float, default=0.5)
+    c.add_argument("--current-shape", action="store_true",
+                   help="export only the current boot's curve. Off by default: "
+                        "the card's axis is supposed to show every lane this "
+                        "model has been sampled at, whatever is booted (each "
+                        "point still names the boot it came from).")
     # No --include-untagged here on purpose: the panel's card has no field for
     # "possibly another model's measurements", so this export only ever carries
     # rows whose model the capture actually states.
@@ -1508,8 +1658,17 @@ def curve_line(model_name, points, knee_lane=None, knee_src=None, stamp=None):
     keeps every raw point."""
     pts = _emittable(points)
     stamp = int(time.time()) if stamp is None else stamp
-    toks = "|".join("{:d} {:.0f} {:.0f}".format(
-        p["lanes"], p["lane_med"], p.get("cumulative") or p["lane_med"]) for p in pts)
+    # Each point is "lane rate cum shapes". The fourth field names the boot
+    # shape(s) the evidence came from ("262144x4", or "262144x2+262144x4" when a
+    # lane really was sampled on both), and "-" when nothing recorded a shape —
+    # e.g. a profile written before shapes were captured, which is honestly
+    # "unknown" and not "the current one". Appended rather than inserted because
+    # the panel splits each point on spaces and reads indices 0..2: an old panel
+    # ignores the extra field and draws the same curve, while a new one can
+    # answer "where did lane 4 come from?" without asking the engine.
+    toks = "|".join("{:d} {:.0f} {:.0f} {}".format(
+        p["lanes"], p["lane_med"], p.get("cumulative") or p["lane_med"],
+        "+".join(sorted(p.get("shapes") or [])) or "-") for p in pts)
     n_sweep = sum(int(p.get("n_sweep") or 0) for p in pts)
     n_obs = sum(int(p.get("n_obs") or 0) for p in pts)
     # Field 0 is the display name and it is not quoted, while "|" is the
@@ -1544,9 +1703,24 @@ def cmd_curve(args):
     # passive source too, or a model that has only ever served real traffic shows
     # an empty chart while `report` prints a populated one.
     stats = {}
-    blended = avg_curve(combined_curve(sh, slots, stats=stats))
+    blended = avg_curve(combined_curve(sh, slots, stats=stats,
+                                       pool_shapes=not getattr(args,
+                                                               "current_shape",
+                                                               False)))
     kn, kn_src = knee(blended, args.min_ratio, with_source=True)
     print(curve_line(sh.get("name"), blended, kn, kn_src))
+    shapes = stats.get("shapes") or {}
+    if stats.get("pooled") and len(shapes) > 1:
+        # The card shows pooled lanes and labels them; the terminal reader gets
+        # the same fact in the same breath, because "lane 4 is from another boot"
+        # is exactly the kind of thing a curve silently hides.
+        print("note: curve pools %d boot shapes of this model (%s); live boot is "
+              "%s. The card marks the lanes that came from elsewhere; "
+              "--current-shape restricts it to one boot." % (
+                  len(shapes),
+                  ", ".join("%s: %d obs" % (k, v)
+                            for k, v in sorted(shapes.items())),
+                  stats.get("current_shape") or "unknown"), file=sys.stderr)
     if stats.get("untagged_excluded"):
         # stdout is the widget's line, one field per thing the panel can draw;
         # the panel has no field for "this may be another model's numbers", so

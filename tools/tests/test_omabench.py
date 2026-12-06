@@ -472,23 +472,173 @@ def test_combined_curve_is_read_only(tmp_path, monkeypatch):
     assert merged[-1]["lanes"] == 3 and merged[-1]["n"] == 3
     assert len(omabench.load_profile(sh)["curve"]) == 2     # report does not write
 
+def _lane_capture(spec, base, shape, rate):
+    """JSONL lines for one capture file. `spec` maps a lane count to how many
+    INDEPENDENT measurements of that concurrency to record; each measurement is
+    `lane` overlapping requests, because overlap is what est_concurrency reads.
+    Measurements are spaced 100s apart and lanes 1000s apart so no two
+    measurements ever share a span. Lane count and sample count are separate
+    knobs on purpose — a fixture where one cluster is both cannot express the
+    difference between 'lane 3' and 'three samples of lane 3', which is exactly
+    what the pooled evidence floor turns on."""
+    lines = []
+    for lanes, measurements in sorted(spec.items()):
+        for m in range(measurements):
+            t = base + 1000.0 * lanes + 100.0 * m
+            for i in range(lanes):
+                lines.append(json.dumps({
+                    "kind": "req", "engine": "M", "shape": shape,
+                    "time": t + 0.5 * i, "duration_s": 10.0,
+                    "decode_tok_s": rate, "id": "b%d-l%d-m%d-i%d" % (
+                        base, lanes, m, i)}))
+    return lines
+
+def test_pooled_curve_shows_every_lane_this_model_has_seen(tmp_path, monkeypatch):
+    # Salt's ruling: "if you have 2 lanes selected our chart for FN would still
+    # show 4". The card's axis is history, not the booted slot count, because a
+    # selector that only shows the current shape hides the evidence for its own
+    # recommendation.
+    monkeypatch.setattr(omabench, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(omabench, "LEGACY_SESSIONS", str(tmp_path / "legacy"))
+    sh = {"name": "M", "max_context": 100, "parallel": 2}
+    (tmp_path / "passive-a.jsonl").write_text("\n".join(
+        _lane_capture({1: 3, 2: 3, 3: 3, 4: 3}, 0,
+                 {"max_context": 100, "parallel": 4}, 60)) + "\n")
+    (tmp_path / "passive-b.jsonl").write_text("\n".join(
+        _lane_capture({1: 3, 2: 3}, 500000,
+                 {"max_context": 100, "parallel": 2}, 70)) + "\n")
+    pooled = omabench.combined_curve(sh, slots=2)
+    assert sorted({p["lanes"] for p in pooled if p["kind"] == "passive"}) == [1, 2, 3, 4]
+    strict = omabench.combined_curve(sh, slots=2, pool_shapes=False)
+    assert max(p["lanes"] for p in strict if p["kind"] == "passive") == 2
+
+def test_a_pooled_point_names_the_boots_behind_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(omabench, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(omabench, "LEGACY_SESSIONS", str(tmp_path / "legacy"))
+    sh = {"name": "M", "max_context": 100, "parallel": 2}
+    (tmp_path / "passive-a.jsonl").write_text("\n".join(
+        _lane_capture({1: 3, 2: 3, 3: 3, 4: 3}, 0,
+                 {"max_context": 100, "parallel": 4}, 60)) + "\n")
+    (tmp_path / "passive-b.jsonl").write_text("\n".join(
+        _lane_capture({1: 3, 2: 3}, 500000,
+                 {"max_context": 100, "parallel": 2}, 70)) + "\n")
+    blended = omabench.avg_curve(omabench.combined_curve(sh, slots=2))
+    by_lane = {p["lanes"]: p for p in blended}
+    assert by_lane[4]["shapes"] == ["100x4"]
+    assert by_lane[1]["shapes"] == ["100x2", "100x4"]
+    # And it reaches the widget's line, so the panel can label the foreign lanes
+    # instead of presenting four boots as one machine.
+    assert omabench.curve_line("M", blended, stamp=0).count("100x2+100x4") == 2
+
+def test_pooling_counts_observations_per_boot_for_the_operator(tmp_path, monkeypatch):
+    monkeypatch.setattr(omabench, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(omabench, "LEGACY_SESSIONS", str(tmp_path / "legacy"))
+    sh = {"name": "M", "max_context": 100, "parallel": 2}
+    (tmp_path / "passive-a.jsonl").write_text("\n".join(
+        _lane_capture({1: 3, 2: 3, 3: 3, 4: 3}, 0,
+                 {"max_context": 100, "parallel": 4}, 60)) + "\n")
+    (tmp_path / "passive-b.jsonl").write_text("\n".join(
+        _lane_capture({1: 3, 2: 3}, 500000,
+                 {"max_context": 100, "parallel": 2}, 70)) + "\n")
+    stats = {}
+    omabench.combined_curve(sh, slots=2, stats=stats)
+    assert stats["shapes"] == {"100x2": 9, "100x4": 30}
+    assert stats["current_shape"] == "100x2" and stats["pooled"] is True
+
+def test_the_shape_tally_counts_only_what_ships(tmp_path, monkeypatch):
+    # `curve` prints this tally to stderr as "this curve pools N boot shapes".
+    # Counting the untagged rows it is about to drop would name a second shape
+    # that never reaches the card, which is the same species of noise as a caveat
+    # printed for data that was filtered out three lines earlier.
+    monkeypatch.setattr(omabench, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(omabench, "LEGACY_SESSIONS", str(tmp_path / "legacy"))
+    sh = {"name": "M", "max_context": 100, "parallel": 2}
+    (tmp_path / "passive-a.jsonl").write_text("\n".join(_lane_capture(
+        {1: 3}, 0, {"max_context": 100, "parallel": 2}, 300)) + "\n")
+    # A SEPARATE file, and no engine key anywhere in it: load_passive lets a
+    # file's own engine tag back-fill rows that carry none, so tagging rows are
+    # and untagging rows cannot be mixed in one capture and still exercise the
+    # exclusion. This is what the November watch-*.jsonl actually looks like.
+    untagged = [json.loads(l) for l in _lane_capture(
+        {1: 3}, 100000, {"max_context": 100, "parallel": 8}, 250)]
+    for row in untagged:
+        row.pop("engine")
+    (tmp_path / "passive-b.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in untagged) + "\n")
+    stats = {}
+    omabench.combined_curve(sh, slots=2, stats=stats)
+    assert stats["shapes"] == {"100x2": 3}
+    assert stats["untagged_excluded"] == 3
+
+def test_a_lane_needs_min_observations_to_reach_the_card(tmp_path, monkeypatch):
+    # Pooling sets the per-FILE floor to 1 (three samples across three boots are
+    # three samples), so the floor has to be enforced on the pooled lane instead.
+    # Without it one stray request at lane 7 draws a lane 7 nobody can defend.
+    monkeypatch.setattr(omabench, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(omabench, "LEGACY_SESSIONS", str(tmp_path / "legacy"))
+    sh = {"name": "M", "max_context": 100, "parallel": 2}
+    (tmp_path / "passive-a.jsonl").write_text("\n".join(
+        _lane_capture({1: 3, 2: 1}, 0, {"max_context": 100, "parallel": 2}, 300)) + "\n")
+    blended = omabench.avg_curve(omabench.combined_curve(sh, slots=2))
+    assert {p["lanes"] for p in blended} == {1, 2}      # blend keeps both, flagged
+    line = omabench.curve_line("M", blended, stamp=0)
+    assert "|1 300 300 100x2" in line                  # 3 observations: ships
+    assert "|2 " not in line                           # 2 observations: does not
+    # And three measurements of the same lane pooled from separate files still
+    # clear the floor, which is the whole reason the per-file floor moved. The
+    # rate is checked by lane, not by value: pooling weights each file's median
+    # by its own sample count, so asserting a number here would be re-deriving
+    # the blend instead of testing the gate.
+    (tmp_path / "passive-b.jsonl").write_text("\n".join(
+        _lane_capture({2: 2}, 900000, {"max_context": 100, "parallel": 2}, 170)) + "\n")
+    line = omabench.curve_line("M", omabench.avg_curve(
+        omabench.combined_curve(sh, slots=2)), stamp=0)
+    assert [int(t.split(" ")[0]) for t in line.split("|")[4:]] == [1, 2]
+
 def test_curve_line_skips_invalid_and_observed_points():
     pts = [{"kind": "sweep", "lanes": 1, "lane_med": 535.0, "cumulative": 535.0},
            {"kind": "sweep", "lanes": 2, "lane_med": 349.0, "cumulative": 697.0,
             "valid": False},
            {"kind": "passive", "lanes": 3, "lane_med": 250.0, "n": 40}]
     assert omabench.curve_line("Flash-Next (Basalt)", pts, knee_lane=1,
-                               stamp=0) == "Flash-Next (Basalt)|0|1|0 0|1 535 535"
+                               stamp=0) == "Flash-Next (Basalt)|0|1|0 0|1 535 535 -"
 
 def test_curve_line_orders_by_lanes_and_drops_point_without_lane():
     pts = [{"kind": "sweep", "lanes": 3, "lane_med": 254.0, "cumulative": 760.0},
            {"kind": "sweep", "lanes": 1, "lane_med": 535.0, "cumulative": 535.0},
            {"kind": "sweep", "lane_med": 999.0, "cumulative": 999.0}]
-    assert omabench.curve_line("M", pts, stamp=0) == "M|0||0 0|1 535 535|3 254 760"
+    assert omabench.curve_line("M", pts, stamp=0) == "M|0||0 0|1 535 535 -|3 254 760 -"
 
 def test_curve_line_empty_points_have_no_payload():
     # The panel renders this shape as a hint line, not an empty chart.
     assert omabench.curve_line("M", [], stamp=0) == "M|0||0 0|"
+
+def test_curve_line_names_the_boot_each_point_came_from():
+    # Provenance is a field on the point, not a guess the panel makes from the
+    # shape currently booted.
+    pts = [{"kind": "avg", "lanes": 1, "lane_med": 308.0, "cumulative": 308.0,
+            "measured": False, "n_obs": 300, "shapes": ["262144x4", "262144x2"]},
+           {"kind": "avg", "lanes": 4, "lane_med": 59.0, "cumulative": 235.0,
+            "measured": False, "n_obs": 12, "shapes": ["262144x4"]}]
+    line = omabench.curve_line("M", pts, knee_lane=2, knee_src="passive", stamp=0)
+    assert "|1 308 308 262144x2+262144x4|" in line
+    assert line.endswith("|4 59 235 262144x4")
+
+def test_an_unknown_shape_ships_as_a_dash_and_not_as_the_live_one():
+    # A profile written before shapes were recorded has no provenance. Rendering
+    # that blank or defaulting it to the current boot would credit this machine
+    # with measurements it may never have made.
+    pts = [{"kind": "sweep", "lanes": 2, "lane_med": 166.0, "cumulative": 333.0}]
+    assert omabench.curve_line("M", pts, stamp=0).endswith("|2 166 333 -")
+
+def test_the_fourth_field_is_appended_so_an_old_panel_draws_the_same_curve():
+    # salt.llama-server's Panel.qml splits a point on spaces and reads indices
+    # 0..2. Whatever else a point carries, those three must mean exactly what
+    # they meant before, or the deployed panel silently misplots the chart.
+    pts = [{"kind": "avg", "lanes": 3, "lane_med": 108.0, "cumulative": 323.0,
+            "measured": False, "n_obs": 700, "shapes": ["262144x4"]}]
+    toks = omabench.curve_line("M", pts, stamp=0).split("|")[-1].split(" ")
+    assert toks[0] == "3" and toks[1] == "108" and toks[2] == "323"
 
 def test_export_curve_writes_one_file_per_model(tmp_path):
     out = omabench.export_curve("Flash-Next (Basalt, eGPU)",
@@ -497,7 +647,7 @@ def test_export_curve_writes_one_file_per_model(tmp_path):
                                 knee_lane=1, curves_dir=str(tmp_path))
     assert out == str(tmp_path / "flash-next-basalt-egpu.txt")
     assert open(out).read().strip().startswith("Flash-Next (Basalt, eGPU)|")
-    assert open(out).read().strip().endswith("0 0|1 535 535")
+    assert open(out).read().strip().endswith("0 0|1 535 535 -")
 
 
 # --- CLI wiring -----------------------------------------------------------
@@ -1077,6 +1227,84 @@ def test_watch_survives_one_failed_scrape(monkeypatch, tmp_path, capsys):
     assert calls["n"] >= 3, "the loop stopped at the first failure"
     assert rc == 0
     assert "sample failed" in capsys.readouterr().out
+
+def _watch_identity_fixture(monkeypatch, tmp_path, shapes):
+    """cmd_watch with `shapes` as the successive model.json contents and a stub
+    watch_once that records which identity each sample was tagged with."""
+    _sandbox(monkeypatch, tmp_path)
+    seen_shapes = []
+
+    def fake_shape(*a, **k):
+        sh = shapes[min(len(seen_shapes), len(shapes) - 1)]
+        if isinstance(sh, Exception):
+            raise sh
+        return dict(sh)
+
+    tagged = []
+
+    def spy(base, backend, sh, seen, path, first_pass=False,
+            identity_stale=False):
+        seen_shapes.append(sh)
+        tagged.append((sh.get("name"), identity_stale))
+        return (1, 0)
+
+    monkeypatch.setattr(omabench, "shape", fake_shape)
+    monkeypatch.setattr(omabench, "watch_once", spy)
+    omabench.cmd_watch(argparse.Namespace(
+        url="http://127.0.0.1:9", minutes=0.005, interval=0.0, quiet=True))
+    return tagged
+
+FN = {"name": "Flash-Next", "backend": "basalt", "parallel": 4, "max_context": 100}
+QW = {"name": "Qwen4", "backend": "basalt", "parallel": 4, "max_context": 100}
+
+def test_a_capture_spanning_a_model_swap_adopts_the_new_model(monkeypatch,
+                                                             tmp_path,
+                                                             capsys):
+    # cmd_watch used to read model.json ONCE and stamp that name on every row for
+    # hours. A swap inside a long window labelled the new model's traffic with
+    # the old model's name — and as an ATTESTED name, so it cleared every untagged
+    # filter and moved Qwen4's numbers into Flash-Next's curve.
+    tagged = _watch_identity_fixture(monkeypatch, tmp_path, [FN, QW])
+    names = [n for n, _ in tagged]
+    assert names[0] == "Flash-Next"
+    assert "Qwen4" in names, "the capture kept crediting the swapped-out model"
+    assert all(n for n in names)
+    assert "identity →" in capsys.readouterr().out
+
+def test_a_half_written_model_json_samples_as_unattributed(monkeypatch, tmp_path):
+    # A swap leaves model.json briefly unreadable. Refusing to sample loses the
+    # traffic; sampling under the last-known name lies about it. So sample, and
+    # mark the rows as unattested so they are kept and excluded.
+    tagged = _watch_identity_fixture(
+        monkeypatch, tmp_path,
+        [FN, omabench.ConfigUnreadable("model.json:Expecting property name")])
+    flags = [s for _, s in tagged]
+    assert flags[0] is False and flags[-1] is True
+    assert all(n == "Flash-Next" for n, _ in tagged)   # last-known name, flagged
+
+def test_a_stale_sample_is_written_as_legacy(tmp_path, monkeypatch):
+    # The flag has to survive into the file, because `legacy` is the one marker
+    # every downstream curve already excludes.
+    monkeypatch.setattr(omabench, "engine_state", lambda base, backend: {
+        "active": 0, "queued": 0, "total_slots": 4})
+    monkeypatch.setattr(omabench, "scrape_requests", lambda base, backend: [])
+    path = str(tmp_path / "passive-x.jsonl")
+    omabench.watch_once("http://x", "basalt", FN, set(), path,
+                        identity_stale=True)
+    row = json.loads(open(path).read().strip())
+    assert row["legacy"] is True and row["identity_stale"] is True
+    assert row["engine"] == "Flash-Next"
+
+def test_a_backend_change_stops_the_capture_instead_of_draining_it(monkeypatch,
+                                                                   tmp_path,
+                                                                   capsys):
+    # The per-request ring is a basalt feature. Swapping to another runtime is
+    # not a rename: every remaining minute of a 12-hour window would be a miss.
+    llama = {"name": "Other", "backend": "llama.cpp", "parallel": 4,
+             "max_context": 100}
+    tagged = _watch_identity_fixture(monkeypatch, tmp_path, [FN, llama])
+    assert [n for n, _ in tagged] == ["Flash-Next"]      # stopped, did not drain
+    assert "backend changed" in capsys.readouterr().out
 
 
 def test_a_profile_that_cannot_be_read_is_not_no_measurements(monkeypatch,
