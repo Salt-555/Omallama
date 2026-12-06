@@ -445,30 +445,69 @@ def ladder(spec, slots):
               f"slots={slots}; those points measure the queue and are marked invalid")
     return vals
 
-def knee(curve, min_ratio=0.5):
+# Salt's ruling, 2026-12-06: "the knee should be able to come from passive
+# sweeps too. the passive is more accurate than our scan anyways."  He is right
+# about the y-axis: a passive observation is a real generation's measured decode
+# rate, while a sweep's rate comes from synthetic prompts. What the sweep used to
+# own exclusively was the x-axis. `lanes` on an observation is INFERRED, by
+# est_concurrency from overlapping request spans, and the knee IS a lane count,
+# so accepted lanes need more than a sighting or two. MIN_OBS_FOR_KNEE is that
+# floor: one coincidental pair of requests must not become the number this tool
+# recommends with. Attribution rules are untouched -- rows naming no model are
+# dropped upstream by load_passive/_row_attribution and boot-shape mismatches by
+# _shape_compatible, so admitting passive never means admitting unattributed
+# traffic.
+MIN_OBS_FOR_KNEE = 3
+
+
+def _knee_candidates(curve):
+    """[(lanes, per-lane rate, source)] for every lane carrying enough evidence
+    to pin a recommendation, `source` being "sweep" or "passive". Raw sweep
+    points have no `measured` key and default to True; blended `avg` points say
+    which evidence they rest on, and an observation-only lane must clear
+    MIN_OBS_FOR_KNEE observations before it participates at all."""
+    out = []
+    for c in curve:
+        if c.get("kind") not in ("sweep", "avg"):
+            continue
+        if not c.get("valid", True) or not c.get("lane_med") or not c.get("lanes"):
+            continue
+        if c.get("measured", True):
+            out.append((int(c["lanes"]), c["lane_med"], "sweep"))
+            continue
+        # Only observations whose model attribution is real count toward the
+        # floor. avg_curve carries n_obs_legacy, the observational weight resting
+        # on a capture that named no model and was attributed to whatever was
+        # resident when someone read it. Admitting passive was Salt's call; a
+        # guess about WHICH MODEL the traffic belongs to was never on the table,
+        # so a lane attested purely by untagged rows stays out.
+        attested = int(c.get("n_obs") or 0) - int(c.get("n_obs_legacy") or 0)
+        if attested >= MIN_OBS_FOR_KNEE:
+            out.append((int(c["lanes"]), c["lane_med"], "passive"))
+    return out
+
+
+def knee(curve, min_ratio=0.5, with_source=False):
     """Largest lane count whose per-lane speed is at or above `min_ratio` of the
     solo lane — where adding a lane stops paying for itself in per-token
     latency. Accepts a raw curve or an avg_curve blend; filtering on
-    kind == "sweep" alone would return None for every blended input. Only lanes
-    carrying measured evidence participate: a blended lane backed purely by
-    inferred real traffic cannot create a recommendation. Advisory
-    only, and derived only from lanes that have a solo reference — with no lane
-    1 measured, there is nothing to measure a ratio against and this returns
-    None rather than guessing."""
-    # `measured` is the rule that keeps this honest. A blended point for a lane
-    # no sweep ever reached carries observations only, and observations are
-    # concurrency inferred from request spans -- including legacy captures with no
-    # model tag, attributed to whatever is resident today. Allowing those to set
-    # the ratio would let stale traffic pin the one number this tool recommends
-    # with, which is what est_concurrency's own docstring promises they never do.
-    # Raw sweep points have no `measured` key, so they default to True.
-    sweep = [c for c in curve if c.get("kind") in ("sweep", "avg")
-             and c.get("valid", True) and c.get("lane_med")
-             and c.get("measured", True)]
-    solo = next((c["lane_med"] for c in sweep if c["lanes"] == 1), None)
+    kind == "sweep" alone would return None for every blended input. Both
+    evidence sources participate, see MIN_OBS_FOR_KNEE: a sweep-quality lane, or
+    a passive lane backed by enough independent observations. Advisory only, and
+    derived only from lanes with a solo reference — with no eligible lane 1 there
+    is nothing to measure a ratio against and this returns None rather than
+    guessing. `with_source=True` returns (lane, "sweep"|"passive") so a caller can
+    say what kind of evidence the advice rests on; the bare number stays the
+    default because most call sites want only that."""
+    cand = _knee_candidates(curve)
+    solo = next((r for lanes, r, _ in cand if lanes == 1), None)
     if not solo:
-        return None
-    return max(c["lanes"] for c in sweep if c["lane_med"] >= solo * min_ratio)
+        return (None, None) if with_source else None
+    best, src = None, None
+    for lanes, rate, source in cand:
+        if rate >= solo * min_ratio and (best is None or lanes > best):
+            best, src = lanes, source
+    return (best, src) if with_source else best
 
 def _refuse_unsupported(sh, what):
     """One gate for all four subcommands. report and curve read the engine too,
@@ -585,7 +624,8 @@ def cmd_sweep(args):
         # tmp+rename) and the widget's 2s poll picks it up mid-sweep.
         try:
             blended = avg_curve(prof["curve"])
-            export_curve(sh.get("name"), blended, knee(blended, args.min_ratio))
+            kn_lane, kn_src = knee(blended, args.min_ratio, with_source=True)
+            export_curve(sh.get("name"), blended, kn_lane, kn_src)
         except EmptyCurve:
             # The usual cause is the first lane of a fresh boot shape: nothing
             # valid has been measured yet, so there is no payload. The panel
@@ -597,10 +637,13 @@ def cmd_sweep(args):
                   f"run `omabench.py curve --refresh` later")
 
     blended = avg_curve(prof["curve"])
-    kn = knee(blended, args.min_ratio)
+    kn, kn_src = knee(blended, args.min_ratio, with_source=True)
     if kn:
-        print(f"\nmeasured knee: lanes ≤{kn} keep per-lane speed ≥{args.min_ratio:.0%} "
-              f"of solo (advisory; boot shape is yours to choose)")
+        evid = ("backed by sweep evidence" if kn_src == "sweep"
+                else f"backed by passive observations only "
+                     f"(≥{MIN_OBS_FOR_KNEE} per lane)")
+        print(f"\nknee: lanes ≤{kn} keep per-lane speed ≥{args.min_ratio:.0%} of "
+              f"solo — {evid}. Advisory; boot shape is yours to choose")
     else:
         # Silence here is a dead end: the reader has a table and no advice, and
         # cannot tell "too few points" from "knee is at lane 1".
@@ -733,7 +776,8 @@ def _emittable(points):
                   key=lambda p: p["lanes"])
 
 
-def export_curve(model_name, points, knee_lane=None, curves_dir=None):
+def export_curve(model_name, points, knee_lane=None, knee_src=None,
+                 curves_dir=None):
     """Slug-named so the panel can `tail` it without knowing about profiles.
 
     A blank name is refused rather than quietly slugged to 'unknown': the
@@ -764,7 +808,7 @@ def export_curve(model_name, points, knee_lane=None, curves_dir=None):
     curves_dir = CURVES_DIR if curves_dir is None else curves_dir
     os.makedirs(curves_dir, exist_ok=True)
     path = os.path.join(curves_dir, slug(model_name) + ".txt")
-    line = curve_line(model_name, points, knee_lane)
+    line = curve_line(model_name, points, knee_lane, knee_src)
     tmp = path + ".tmp"
     with open(tmp, "w") as fh:
         fh.write(line + "\n")
@@ -1245,7 +1289,8 @@ def cmd_report(args):
     if legacy_rows:
         print(f"  {legacy_rows} row(s) come from legacy captures that carry no model "
               f"tag and were attributed to the resident model. Excluded from the "
-              f"knee, which only measured lanes can set.")
+              f"knee: passive lanes may set it now, but a guess about which model "
+              f"the traffic belongs to may not.")
     if args.json:
         print(json.dumps(merged, indent=2))
         return 0
@@ -1254,9 +1299,12 @@ def cmd_report(args):
     # disagree. The GRAPH still takes the merged curve, because that is what
     # carries the separate hollow observation marks; blending first would
     # flatten real traffic into the measured series and lose the distinction.
-    kn = knee(avg_curve(merged), args.min_ratio)
+    kn, kn_src = knee(avg_curve(merged), args.min_ratio, with_source=True)
     if kn:
-        print(f"measured knee: lanes ≤{kn} at ≥{args.min_ratio:.0%} of solo")
+        evid = ("sweep evidence" if kn_src == "sweep"
+                else f"passive observations only, ≥{MIN_OBS_FOR_KNEE} per lane")
+        print(f"knee: lanes ≤{kn} at ≥{args.min_ratio:.0%} of solo "
+              f"({evid})")
     else:
         print("no knee yet — a knee needs a valid lane-1 point and at least one "
               "higher lane to compare against. The graph is drawn without one.")
@@ -1336,11 +1384,17 @@ def main(argv=None):
 
 CURVES_DIR = os.path.expanduser("~/.config/llama-server/curves")
 
-def curve_line(model_name, points, knee_lane=None, stamp=None):
+def curve_line(model_name, points, knee_lane=None, knee_src=None, stamp=None):
     """One-line export the widget tails, so QML parses it without python or
     JSON (it is not the same shape as .tps_history, which monitor.sh writes one
-    "<epoch> <tps> <tokens>" per line):  name|stamp|knee|n_sweep n_obs|lane rate
-    cum[ …]
+    "<epoch> <tps> <tokens>" per line):  name|stamp|knee[s|p]|"n_sweep n_obs"|
+    "lane rate cum"[ …]
+    The knee field carries a one-letter provenance suffix, "s" for a lane backed
+    by sweep evidence and "p" for one that only passive observations support
+    (see MIN_OBS_FOR_KNEE). It is a SUFFIX on purpose: the panel reads the knee
+    with parseInt, which stops at the first non-digit, so an old panel keeps
+    drawing the right lane and only the new one can say what the number rests
+    on. No suffix means the caller did not say, and the card stays mute.
     Consumes the BLENDED curve from avg_curve (Design revision decision 3), so
     one point per lane carrying both sources. Invalid lanes — a measured batch
     that hit the queue — are excluded; the blend is a view, the profile JSON
@@ -1357,8 +1411,9 @@ def curve_line(model_name, points, knee_lane=None, stamp=None):
     # counts land in the wrong place. The slug sanitises the filename; this
     # sanitises the line.
     safe = str(model_name or "").replace("|", " ").replace("\n", " ").strip()
-    return "{}|{}|{}|{} {}|{}".format(safe, stamp,
-                                      knee_lane or "", n_sweep, n_obs, toks)
+    kn = "" if not knee_lane else "%d%s" % (
+        int(knee_lane), {"sweep": "s", "passive": "p"}.get(knee_src or "", ""))
+    return "{}|{}|{}|{} {}|{}".format(safe, stamp, kn, n_sweep, n_obs, toks)
 
 def cmd_curve(args):
     sh = shape()
@@ -1383,8 +1438,8 @@ def cmd_curve(args):
     # an empty chart while `report` prints a populated one.
     stats = {}
     blended = avg_curve(combined_curve(sh, slots, stats=stats))
-    kn = knee(blended, args.min_ratio)
-    print(curve_line(sh.get("name"), blended, kn))
+    kn, kn_src = knee(blended, args.min_ratio, with_source=True)
+    print(curve_line(sh.get("name"), blended, kn, kn_src))
     if stats.get("untagged_excluded"):
         # stdout is the widget's line, one field per thing the panel can draw;
         # the panel has no field for "this may be another model's numbers", so
@@ -1411,7 +1466,7 @@ def cmd_curve(args):
                   file=sys.stderr)
             return 3
         try:
-            path = export_curve(sh.get("name"), blended, kn)
+            path = export_curve(sh.get("name"), blended, kn, kn_src)
         except EmptyCurve as exc:
             # The payload has to be non-empty, not merely the blend: a curve
             # whose every lane queued blends to points that all get filtered out

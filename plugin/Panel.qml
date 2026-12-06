@@ -711,12 +711,18 @@ Panel {
                     ? "tok/s per lane · " + root.speedCurve.nSweep
                       + " lane samples + " + root.speedCurve.nObs
                       + " observations"
-                      + (root.speedCurve.knee > 0 ? " · knee at " + root.speedCurve.knee : "")
+                      + (root.speedCurve.knee > 0
+                         ? " · knee at " + root.speedCurve.knee
+                           + (root.speedCurve.kneeSrc === "passive" ? " (passive)"
+                             : root.speedCurve.kneeSrc === "sweep" ? " (swept)"
+                             : "")
+                         : "")
                       + root.curveAge(root.speedCurve.stamp)
                     : (root.curveRejectedName !== ""
                        ? "curve file names " + root.curveRejectedName
                          + " — not this model; re-run omabench.py sweep"
-                       : "speed curve: none for this model yet — run omabench.py sweep")
+                       : "speed curve: none for this model yet — run omabench.py "
+                         + "sweep, or let watch-mode collect real traffic")
               color: Commons.Color.tooltip.text
               opacity: root.speedCurve.present ? 0.75 : 0.5
               font.family: Style.font.family
@@ -966,10 +972,14 @@ Panel {
                 font.family: Style.font.family
                 font.pixelSize: Style.font.bodySmall
               }
-              // Only appears once a sweep has actually measured a knee; passive
-              // traffic cannot produce one (see knee() in omabench.py), so an
-              // always-visible entry would be a legend for a mark that never
-              // exists.
+              // Conditional because a card with no knee has no orange mark to
+              // explain, and an entry for a mark that never appears is a lie of
+              // its own. It used to be conditional for a different reason
+              // entirely ("passive traffic cannot produce one"); Salt ruled
+              // otherwise on 2026-12-06 and omabench now derives the knee from
+              // lanes backed by enough real traffic, so this entry can appear
+              // with no sweep having ever run, and the caption says "(passive)"
+              // when it does.
               Rectangle {
                 visible: root.speedCurve.knee > 0
                 anchors.verticalCenter: parent.verticalCenter
@@ -1542,8 +1552,19 @@ Panel {
         // field 3 is "n_sweep n_obs" (blended-curve provenance); points
         // begin at field 4.
         var nc = String(f[3] || "0 0").trim().split(/\s+/)
+        var kraw = String(f[2] || "").trim()
         root.speedCurve = ({present: pts.length > 0, name: f[0] || "",
-                            knee: parseInt(f[2] || "0", 10) || 0,
+                            knee: parseInt(kraw || "0", 10) || 0,
+                            // The producers suffix the knee field with the kind of
+                            // evidence behind it: "s" = a sweep measured that lane,
+                            // "p" = passive observations only (omabench
+                            // MIN_OBS_FOR_KNEE is the floor). parseInt above stops
+                            // at the letter, so an older card still marks the right
+                            // lane; this card can additionally say what the number
+                            // rests on. No suffix (an older producer) stays mute
+                            // rather than guessing which evidence it was.
+                            kneeSrc: (kraw.slice(-1) === "p" ? "passive"
+                                       : (kraw.slice(-1) === "s" ? "sweep" : "")),
                             nSweep: parseInt(nc[0] || "0", 10) || 0,
                             nObs: parseInt(nc[1] || "0", 10) || 0, pts: pts,
                             // Field 1 has always carried the export timestamp and

@@ -1324,10 +1324,13 @@ def test_the_cumulative_blend_uses_the_same_clean_evidence_as_the_rate():
         "one row cannot report 260 per lane and a ceiling that is not 4x it")
 
 
-def test_a_lane_backed_only_by_observations_cannot_set_the_knee():
-    # est_concurrency promises observed points "never drive a recommendation";
-    # knee() took blended points, so 50 inferred requests at lane 4 pinned the
-    # recommendation with no measured evidence behind it at all.
+def test_a_lane_backed_by_enough_observations_can_set_the_knee():
+    # Salt's ruling, 2026-12-06: "the knee should be able to come from passive
+    # sweeps too. the passive is more accurate than our scan anyways."  This
+    # replaces the old policy test, which demanded knee()==1 here: that rule
+    # made the knee unobtainable on the machine it ships for, because the live
+    # store held 649 passive observations and `0 lane samples`, so the widget
+    # could never mark a knee at all while its chart showed four lanes.
     blended = omabench.avg_curve([
         {"kind": "sweep", "lanes": 1, "lane_med": 500.0, "cumulative": 500.0,
          "n_samples": 1, "valid": True, "ts": 1},
@@ -1335,8 +1338,113 @@ def test_a_lane_backed_only_by_observations_cannot_set_the_knee():
         {"kind": "passive", "lanes": 8, "lane_med": 470.0, "n": 50},
     ])
     assert [p for p in blended if p["lanes"] == 8][0]["measured"] is False
+    assert omabench.knee(blended, 0.5) == 8, (
+        "passive observations still cannot set the knee")
+    assert omabench.knee(blended, 0.5, with_source=True) == (8, "passive"), (
+        "the caller cannot tell a swept recommendation from an inferred one")
+
+
+def test_the_knee_survives_a_machine_that_has_never_been_swept():
+    # The whole point of the ruling: four lanes of real traffic and no sweep on
+    # record is a normal state for this box, and it must produce advice.
+    blended = omabench.avg_curve([
+        {"kind": "passive", "lanes": 1, "lane_med": 500.0, "n": 40},
+        {"kind": "passive", "lanes": 3, "lane_med": 460.0, "n": 40},
+        {"kind": "passive", "lanes": 7, "lane_med": 200.0, "n": 40},
+    ])
+    assert omabench.knee(blended, 0.5) == 3
+    assert omabench.knee(blended, 0.5, with_source=True) == (3, "passive")
+
+
+def test_a_thin_passive_lane_cannot_pin_the_knee():
+    # Passive is admitted; one coincidental pair of requests is not a
+    # measurement of a lane. `lanes` on an observation is INFERRED by
+    # est_concurrency, and the knee is a lane count, so the floor is the only
+    # thing between an accident of timing and the recommendation.
+    thin = omabench.avg_curve([
+        {"kind": "sweep", "lanes": 1, "lane_med": 500.0, "cumulative": 500.0,
+         "n_samples": 1, "valid": True, "ts": 1},
+        {"kind": "passive", "lanes": 6, "lane_med": 490.0,
+         "n": omabench.MIN_OBS_FOR_KNEE - 1},
+    ])
+    assert omabench.knee(thin, 0.5) == 1, (
+        "a lane with fewer than MIN_OBS_FOR_KNEE observations set the knee")
+    thick = omabench.avg_curve([
+        {"kind": "sweep", "lanes": 1, "lane_med": 500.0, "cumulative": 500.0,
+         "n_samples": 1, "valid": True, "ts": 1},
+        {"kind": "passive", "lanes": 6, "lane_med": 490.0,
+         "n": omabench.MIN_OBS_FOR_KNEE},
+    ])
+    assert omabench.knee(thick, 0.5) == 6, (
+        "the floor is not metatable: a lane that clears it is still ignored")
+
+
+def test_untagged_observations_do_not_count_toward_the_knee_floor():
+    # Admitting passive was Salt's call. A guess about WHICH MODEL the traffic
+    # belongs to was never part of it, so observations resting on an untagged
+    # legacy capture do not count toward MIN_OBS_FOR_KNEE.
+    blended = omabench.avg_curve([
+        {"kind": "sweep", "lanes": 1, "lane_med": 500.0, "cumulative": 500.0,
+         "n_samples": 1, "valid": True, "ts": 1},
+        {"kind": "passive", "lanes": 5, "lane_med": 480.0, "n": 40,
+         "legacy": True},
+    ])
+    lane = [p for p in blended if p["lanes"] == 5][0]
+    assert lane["n_obs"] == lane["n_obs_legacy"] == 40, (
+        "the untagged weight is not separable, so the floor could not exclude it")
     assert omabench.knee(blended, 0.5) == 1, (
-        "the knee was set by lanes no sweep ever measured")
+        "traffic attributed by guesswork helped set the recommendation")
+
+
+def test_the_exported_knee_carries_its_evidence_suffix():
+    # The panel reads the knee with parseInt, which stops at the letter, so the
+    # suffix is free to an old card and the new one can say what the number
+    # rests on. A line without a suffix must stay blank when there is no knee.
+    swept = omabench.avg_curve([
+        {"kind": "sweep", "lanes": 1, "lane_med": 500.0, "cumulative": 500.0,
+         "n_samples": 1, "valid": True, "ts": 1},
+        {"kind": "sweep", "lanes": 2, "lane_med": 400.0, "cumulative": 800.0,
+         "n_samples": 1, "valid": True, "ts": 2},
+    ])
+    kn, src = omabench.knee(swept, 0.5, with_source=True)
+    assert omabench.curve_line("M", swept, kn, src).split("|")[2] == "2s"
+    inferred = omabench.avg_curve([
+        {"kind": "passive", "lanes": 1, "lane_med": 500.0, "n": 40},
+        {"kind": "passive", "lanes": 2, "lane_med": 400.0, "n": 40},
+    ])
+    kn, src = omabench.knee(inferred, 0.5, with_source=True)
+    assert omabench.curve_line("M", inferred, kn, src).split("|")[2] == "2p"
+    assert omabench.curve_line("M", swept, None, None).split("|")[2] == ""
+
+
+def test_curve_prints_and_writes_the_same_knee_field(monkeypatch, tmp_path,
+                                                    capsys):
+    # cmd_curve formats the widget's line TWICE, once for stdout (what the
+    # operator reads) and once for the file (what the panel draws). A change that
+    # reaches one and not the other ships a card that disagrees with the
+    # terminal, and it did exactly that: the printed line carried the knee's
+    # evidence suffix "2p" while the file got a bare "2", so the card printed
+    # "knee at 2" with no provenance and the suffix looked like a QML bug.
+    monkeypatch.setattr(omabench, "shape", lambda: {
+        "name": "M", "max_context": 100, "parallel": 4, "backend": "basalt"})
+    monkeypatch.setattr(omabench, "engine_state",
+                        lambda url, backend: {"total_slots": 4, "active": 0,
+                                              "queued": 0})
+    raw = [{"kind": "passive", "lanes": 1, "lane_med": 300.0, "n": 9},
+           {"kind": "passive", "lanes": 2, "lane_med": 210.0, "n": 9}]
+    monkeypatch.setattr(omabench, "combined_curve",
+                        lambda sh, slots, stats=None, **kw: list(raw))
+    monkeypatch.setattr(omabench, "CURVES_DIR", str(tmp_path / "curves"))
+    rc = omabench.main(["curve", "--refresh"])
+    printed = capsys.readouterr().out.strip().splitlines()[0]
+    assert rc == 0, printed
+    written = (tmp_path / "curves" / "m.txt").read_text().strip()
+    a, b = printed.split("|"), written.split("|")
+    assert a[2] == "2p", "the terminal lost the evidence suffix: %r" % a[2]
+    assert b[2] == "2p", "the widget's file lost it: %r" % b[2]
+    # Same name, same knee, same points. The stamp is allowed to differ by the
+    # second between the two calls, and only that.
+    assert a[0] == b[0] and a[3:] == b[3:], (printed, written)
 
 
 def test_the_legacy_mark_survives_bucketing_and_reaches_the_blend():
