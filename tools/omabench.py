@@ -341,10 +341,6 @@ def run_batch(base, model, backend, lanes, tokens, temperature, timeout,
     s["wall_s"] = wall
     return s
 
-# /proc/net/tcp* print a peer as hex words in host byte order, which is not how
-# a person writes an address: ::1 is 00000000000000000000000001000000 and a
-# v4-mapped peer begins 0000000000000000FFFF0000. Verified against a live ::1
-# socketpair in the test suite, because a hand-written hex string proves nothing.
 # /proc/net/tcp* print a peer as four little-endian hex words, which is not how
 # a person writes an address: ::1 is 00000000000000000000000001000000 and
 # ::ffff:127.0.0.1 is 0000000000000000FFFF00000100007F. These are verified
@@ -386,7 +382,14 @@ def door_connections(proc_net_tcp_body=None, port=6969):
 def wait_idle(base, backend, wait=60.0, settle=2.0, port=None):
     """Gate every measurement. Returns (ok, reason)."""
     if port is None:
-        port = int(base.rsplit(":", 1)[-1].split("/")[0])
+        # `http://localhost` has no port to split, and int("http://localhost")
+        # raised ValueError out of the gate. A gate that cannot tell which door
+        # to watch must say so and stay shut, not crash and not assume.
+        try:
+            port = int(base.rsplit(":", 1)[-1].split("/")[0])
+        except ValueError:
+            return False, (f"cannot read a port from {base!r}; pass --url with a "
+                           f"port so the queue door can be checked")
     deadline = time.time() + wait
     clear_since = None
     while True:
@@ -617,16 +620,37 @@ def avg_curve(curve):
         by_lane.setdefault(int(lanes), []).append({
             "w": max(w, 1.0), "rate": lane_med, "passive": is_passive,
             "valid": bool(p.get("valid", True)),
+            # Carried through so the aggregation below can tell newest from
+            # oldest. Without it every entry compares as ts 0 and "newest"
+            # silently means "first stored", which is the opposite of the rule.
+            "ts": p.get("ts") or 0,
             "cum": p.get("cumulative"), "lanes": int(lanes)})
     out = []
     for lanes, pts in sorted(by_lane.items()):
-        tw = sum(x["w"] for x in pts)
-        rate = sum(x["w"] * x["rate"] for x in pts) / tw
-        n_sweep = int(sum(x["w"] for x in pts if not x["passive"]))
-        n_obs = int(sum(x["w"] for x in pts if x["passive"]))
-        measured = any(not x["passive"] for x in pts)
-        valid = (all(x["valid"] for x in pts if not x["passive"])
-                 if n_sweep else True)
+        sweep_pts = [x for x in pts if not x["passive"]]
+        obs_pts = [x for x in pts if x["passive"]]
+        clean = [x for x in sweep_pts if x["valid"]]
+        # Validity follows the NEWEST sweep point, not every point ever stored.
+        # A lane whose only evidence queued is invalid and must stay off the
+        # axis. But `all(...)` over the whole history meant one collided batch
+        # disqualified that lane forever: re-sweeping it cleanly appended a good
+        # point, the lane still read invalid, curve_line dropped it, and the knee
+        # stayed pinned one lane lower than the machine demonstrably achieves,
+        # with hand-editing profile JSON as the only cure.
+        newest = max(sweep_pts, key=lambda x: x.get("ts") or 0) if sweep_pts else None
+        valid = bool(newest["valid"]) if newest else True
+        # And the number a clean lane shows is built from its clean evidence. A
+        # depressed queue-collision rate is not allowed to pull a later clean
+        # measurement down; it stays in the profile, and report still prints it
+        # as an invalid point. When contamination is ALL a lane has, it is used
+        # as-is and the lane is invalid, which is the honest pairing.
+        basis = clean if clean else sweep_pts
+        use = basis + obs_pts
+        tw = sum(x["w"] for x in use)
+        rate = sum(x["w"] * x["rate"] for x in use) / tw
+        n_sweep = int(sum(x["w"] for x in basis))
+        n_obs = int(sum(x["w"] for x in obs_pts))
+        measured = bool(sweep_pts)
         cums = [(x["w"], x["cum"]) for x in pts if x.get("cum")]
         derived = not cums
         cum = ((sum(w * c for w, c in cums) / sum(w for w, _ in cums))
@@ -1049,7 +1073,9 @@ def cmd_report(args):
     svg = render_svg(merged, knee_lane=kn, title=sh["name"])
     out = args.svg or os.path.join(STATE_DIR,
                                    profile_name(sh, slots).replace(".json", ".svg"))
-    os.makedirs(os.path.dirname(out), exist_ok=True)
+    dest_dir = os.path.dirname(out)
+    if dest_dir:                       # a bare filename has no directory to make
+        os.makedirs(dest_dir, exist_ok=True)
     with open(out, "w") as fh:
         fh.write(svg)
     print(f"\ngraph: {out}")

@@ -1140,3 +1140,146 @@ def test_a_curve_with_no_rates_says_so_instead_of_faking_an_axis():
                                 "lane_med": None, "cumulative": None,
                                 "valid": True, "n_samples": 1}], 0, "rateless")
     assert "no data" in svg
+
+
+# ===== round 4: the last two findings from the third wave =================
+
+def test_a_lane_poisoned_by_one_queued_batch_recovers_on_a_clean_resweep(
+        tmp_path, monkeypatch):
+    # avg_curve used to take `all(valid)` over every point ever stored for a
+    # lane, so one collided batch kept that lane off the axis permanently: the
+    # clean re-sweep appended a good point, the lane still read invalid,
+    # curve_line dropped it, and the knee stayed pinned one lane low with
+    # hand-editing profile JSON as the only cure.
+    old = _good(4, 120.0)
+    old.update({"ts": 1000, "valid": False, "note": "queue peaked at 2",
+                "peak_queue": 2})
+    fresh = _good(4, 260.0)
+    fresh["ts"] = 2000
+    solo = _good(1, 500.0)
+    solo["ts"] = 2000
+    blended = omabench.avg_curve([solo, old, fresh])
+    lane4 = [p for p in blended if p["lanes"] == 4][0]
+    assert lane4["valid"] is True, (
+        "a clean re-sweep must be able to clear a lane's old contamination")
+    assert lane4["lane_med"] == 260.0, (
+        "a clean lane must show its clean measurement, not a blend with the "
+        "contaminated one (got %r)" % lane4["lane_med"])
+    assert omabench.knee(blended, 0.5) == 4, (
+        "the knee is still pinned by a lane the machine can actually serve")
+
+
+def test_a_lane_with_only_contaminated_evidence_stays_invalid():
+    # The other half of the rule: recency must not become laundering.
+    bad = _good(2, 110.0)
+    bad.update({"valid": False, "note": "queue peaked at 3", "peak_queue": 3})
+    blended = omabench.avg_curve([_good(1, 500.0), bad])
+    lane2 = [p for p in blended if p["lanes"] == 2][0]
+    assert lane2["valid"] is False
+    assert not omabench._emittable(blended) or len(
+        [p for p in omabench._emittable(blended) if p["lanes"] == 2]) == 0, \
+        "an invalid lane must not reach the widget's line"
+
+
+def test_a_url_without_a_port_refuses_rather_than_crashing(monkeypatch):
+    # int("http://localhost".rsplit(":")[-1]) raised straight out of the gate.
+    monkeypatch.setattr(omabench, "engine_state",
+                        lambda *a, **k: {"active": 0, "queued": 0})
+    monkeypatch.setattr(omabench, "door_connections", lambda *a, **k: 0)
+    ok, why = omabench.wait_idle("http://localhost", "basalt", wait=0.1)
+    assert ok is False
+    assert "port" in why, why
+
+
+def test_report_accepts_a_bare_svg_filename(monkeypatch, tmp_path):
+    # os.makedirs(os.path.dirname("out.svg")) == os.makedirs("") -> FileNotFoundError
+    _sandbox(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    io.open(omabench.MODEL_JSON, "w").write(json.dumps(
+        {"name": "M", "backend": "basalt", "parallel": 4, "max_context": 100}))
+    sh = omabench.shape()
+    prof = {"identity": {}, "ctx": 100, "slots": 4, "curve": [_good(1, 500.0)]}
+    omabench.save_profile(prof, sh, slots=4)
+    monkeypatch.setattr(omabench, "engine_state", lambda *a, **k: {
+        "total_slots": 4, "vram_used_gib": 1.0, "vram_total_gib": 2.0})
+    rc = omabench.cmd_report(argparse.Namespace(
+        url="http://127.0.0.1:9", min_ratio=0.7, json=False, svg="bare.svg"))
+    assert rc == 0
+    assert (tmp_path / "bare.svg").exists()
+
+
+def test_a_failed_curve_export_does_not_abort_the_ladder(monkeypatch, tmp_path):
+    # Round 1 claimed this behaviour in a print() and never tested it: the
+    # widget's file is a convenience, and losing it must not discard the GPU
+    # minutes already spent measuring the remaining lanes.
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    fired = []
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    def batch(url, model, backend, lanes, tokens, temperature, timeout, **k):
+        fired.append(lanes)
+        return _good(lanes, 400.0 - 50.0 * lanes)
+
+    monkeypatch.setattr(omabench, "shape", lambda *a, **k: {
+        "name": "M", "backend": "basalt", "parallel": 4, "max_context": 100})
+    monkeypatch.setattr(omabench, "engine_state", lambda *a, **k: {
+        "total_slots": 4, "vram_used_gib": 1.0, "vram_total_gib": 2.0})
+    monkeypatch.setattr(omabench, "wait_idle", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(omabench, "door_connections", lambda *a: 0)
+    monkeypatch.setattr(omabench, "run_batch", batch)
+    monkeypatch.setattr(omabench, "export_curve", boom)
+    omabench.cmd_sweep(argparse.Namespace(
+        url="http://127.0.0.1:9", model="m", lanes="1,2,3", runs=1, tokens=8,
+        temperature=0.0, timeout=5, wait=1, no_metrics=True, min_ratio=0.7))
+    assert fired == [1, 2, 3], "an export failure aborted the remaining lanes"
+    prof = omabench.load_profile(omabench.shape(), slots=4)
+    assert [p["lanes"] for p in prof["curve"]] == [1, 2, 3], \
+        "the measurements themselves were lost with the export"
+
+
+def test_the_idle_gate_is_re_checked_before_every_batch(monkeypatch, tmp_path):
+    # Round 1 also only asserted the gate exists. If it were sampled once per
+    # lane, a household request between batches would be measured as capacity.
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    gate = iter([(True, ""), (False, "someone started a turn"), (True, "")])
+    fired = []
+
+    def batch(url, model, backend, lanes, tokens, temperature, timeout, **k):
+        fired.append(lanes)
+        return _good(lanes, 400.0)
+
+    monkeypatch.setattr(omabench, "shape", lambda *a, **k: {
+        "name": "M", "backend": "basalt", "parallel": 4, "max_context": 100})
+    monkeypatch.setattr(omabench, "engine_state", lambda *a, **k: {
+        "total_slots": 4, "vram_used_gib": 1.0, "vram_total_gib": 2.0})
+    monkeypatch.setattr(omabench, "wait_idle", lambda *a, **k: next(gate))
+    monkeypatch.setattr(omabench, "door_connections", lambda *a: 0)
+    monkeypatch.setattr(omabench, "run_batch", batch)
+    omabench.cmd_sweep(argparse.Namespace(
+        url="http://127.0.0.1:9", model="m", lanes="2", runs=3, tokens=8,
+        temperature=0.0, timeout=5, wait=1, no_metrics=True, min_ratio=0.7))
+    assert len(fired) == 2, (
+        "three runs asked for three gate checks; a busy engine between batches "
+        "must cost that batch, not become a measurement")
+
+
+def test_the_newest_point_decides_validity_in_both_directions():
+    # Without a test in this second direction, "validity follows the newest
+    # point" could be implemented as "any clean point wins" and still pass.
+    clean_then_dirty = [_good(3, 300.0),
+                        dict(_good(3, 120.0), ts=2000, valid=False,
+                             note="queue peaked at 2", peak_queue=2)]
+    clean_then_dirty[0]["ts"] = 1000
+    lane = [p for p in omabench.avg_curve(clean_then_dirty) if p["lanes"] == 3][0]
+    assert lane["valid"] is False, (
+        "the most recent evidence queued; an older clean point must not vouch "
+        "for the current boot")
+    dirty_then_clean = [dict(_good(3, 120.0), ts=1000, valid=False,
+                             note="queue peaked at 2", peak_queue=2),
+                        dict(_good(3, 300.0), ts=2000)]
+    lane = [p for p in omabench.avg_curve(dirty_then_clean) if p["lanes"] == 3][0]
+    assert lane["valid"] is True
