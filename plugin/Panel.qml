@@ -792,30 +792,43 @@ Panel {
                       ? Math.round(speedCurveChart.vSpan
                                    * (pd.rate - pd.cum) / speedCurveChart.peak)
                       : 0
-                  // The lane a sweep measured as the knee: this lane's dot takes
-                  // the theme's accent so "stop here" is locatable at a glance.
+                  // The knee is a LANE COUNT, not a point on either series: it
+                  // says "past here, adding lanes stops paying", which is a
+                  // statement about aggregate throughput, so the MARK rides the
+                  // cumulative ring. On the per-lane dot it asserted a knee on a
+                  // series that falls monotonically with lanes and has no knee to
+                  // find. Kept for the record: omabench's knee() finds the
+                  // largest lane count whose per-lane median is still >= 50% of
+                  // the solo lane, so the NUMBER is computed as a latency ratio
+                  // while the MARK is an aggregate statement. Same x, two
+                  // different quantities — see the note beside kneeColor.
                   readonly property bool isKnee: ok && root.speedCurve.knee > 0
                                                  && pd.lane === root.speedCurve.knee
 
                   // per-lane tok/s — the number that pays your latency bill.
-                  // Dimmed past the knee, so "stop here" is visible without a
-                  // second caption.
+                  // Dimmed past the knee so the recommended range is visible,
+                  // but never marked for it: the knee is not a property of this
+                  // series.
                   Rectangle {
                     anchors.centerIn: parent
-                    // Size carries the knee as well as colour so the marker
-                    // survives even a monochrome palette; colour comes from
-                    // speedCurveChart.kneeColor (see the reason there — no
-                    // theme role on this theme is chromatic).
-                    width: curvePoint.isKnee ? 9 : 7
+                    width: 7
                     height: width; radius: width / 2
-                    color: curvePoint.isKnee ? speedCurveChart.kneeColor
-                                             : root.barForeground
+                    color: root.barForeground
                     opacity: (root.speedCurve.knee > 0 && curvePoint.ok
                               && curvePoint.pd
                               && curvePoint.pd.lane > root.speedCurve.knee) ? 0.4 : 0.95
                   }
 
-                  // cumulative tok/s — the ceiling the card is actually at.
+                  // cumulative tok/s — the ceiling the card is actually at, and
+                  // the series the knee belongs to. The knee ring takes the
+                  // literal kneeColor (its definition says why no palette role
+                  // here will do) and grows 11 -> 15 with a 2px border, so the
+                  // mark survives a monochrome theme.
+                  // `|| isKnee` on visibility is load-bearing: cumShown needs
+                  // cum > rate*1.02, and at lane 1 cum == rate, so a knee of 1
+                  // ("run one lane, that is the whole curve") would otherwise
+                  // have had no glyph to carry the mark at all. cumOffset is 0 in
+                  // exactly that case, so the ring lands concentric with the dot.
                   // anchors.centerIn + verticalCenterOffset. The offset is a
                   // pure difference of two values through the same linear map, so
                   // the base terms of the dot's own y cancel:
@@ -827,14 +840,16 @@ Panel {
                   // and a direct y on an anchored item is the bug class Qt refuses
                   // to render.
                   Rectangle {
-                    visible: curvePoint.cumShown
+                    visible: curvePoint.cumShown || curvePoint.isKnee
                     anchors.centerIn: parent
                     anchors.verticalCenterOffset: curvePoint.cumOffset
-                    width: 11; height: 11; radius: 5.5
+                    width: curvePoint.isKnee ? 15 : 11
+                    height: width; radius: width / 2
                     color: "transparent"
-                    border.width: 1
-                    border.color: root.barForeground
-                    opacity: 0.45
+                    border.width: curvePoint.isKnee ? 2 : 1
+                    border.color: curvePoint.isKnee ? speedCurveChart.kneeColor
+                                                    : root.barForeground
+                    opacity: curvePoint.isKnee ? 0.95 : 0.45
                   }
 
                   // The cumulative number, same side rule as the per-lane one so
@@ -958,8 +973,14 @@ Panel {
               Rectangle {
                 visible: root.speedCurve.knee > 0
                 anchors.verticalCenter: parent.verticalCenter
-                width: 9; height: 9; radius: 4.5
-                color: speedCurveChart.kneeColor
+                // Hollow, because that is what a knee looks like on the chart
+                // now: a ring on the cumulative series, not a filled dot. The
+                // shape carries "which series" and the colour carries "knee",
+                // so the label stays one word.
+                width: 11; height: 11; radius: 5.5
+                color: "transparent"
+                border.width: 2
+                border.color: speedCurveChart.kneeColor
                 opacity: 0.95
               }
               Text {
