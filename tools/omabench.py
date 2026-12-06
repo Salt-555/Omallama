@@ -374,6 +374,11 @@ def cmd_sweep(args):
         print(f"refusing: backend {sh['backend']!r} is not supported yet "
               f"(basalt and llama.cpp-family only). The server was not touched.")
         return 2
+    if not (sh.get("name") or "").strip():
+        print("refusing: model.json reports no model name, so no measurement "
+              "made here could ever be attributed to a model. The server was "
+              "not touched.")
+        return 2
     st = engine_state(args.url, sh["backend"])
     if st is None:
         print(f"engine at {args.url} is not answering — nothing measured")
@@ -484,7 +489,17 @@ def avg_curve(curve):
     return out
 
 def export_curve(model_name, points, knee_lane=None, curves_dir=None):
-    """Slug-named so the panel can `tail` it without knowing about profiles."""
+    """Slug-named so the panel can `tail` it without knowing about profiles.
+
+    A blank name is refused rather than quietly slugged to 'unknown': the
+    widget derives its filename from the live model.json and guards an empty
+    slug out (salt.llama-server Panel.qml, loadCurve), so an unknown.txt curve
+    is unreadable by anything. Orphaning real measurements in silence is worse
+    than failing here.
+    """
+    if not (model_name or "").strip():
+        raise ValueError("export_curve: blank model name; refusing to write "
+                         "a curve that no panel could ever display")
     curves_dir = CURVES_DIR if curves_dir is None else curves_dir
     os.makedirs(curves_dir, exist_ok=True)
     path = os.path.join(curves_dir, slug(model_name) + ".txt")
@@ -885,6 +900,12 @@ def curve_line(model_name, points, knee_lane=None, stamp=None):
 
 def cmd_curve(args):
     sh = shape()
+    if not (sh.get("name") or "").strip():
+        # Before engine_state: a nameless identity has nothing to export, and
+        # this path must not query the engine for a file it will not write.
+        print("refusing: model.json reports no model name — nothing to name "
+              "the curve file with", file=sys.stderr)
+        return 1
     st = engine_state(args.url, sh["backend"])
     slots = (st or {}).get("total_slots") or sh.get("parallel")
     # combined_curve, not load_profile: the widget's line has to carry the

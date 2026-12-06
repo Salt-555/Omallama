@@ -450,3 +450,60 @@ def test_legend_names_both_series_when_measurements_exist():
     assert any("per lane" in l for l in labels), labels
     assert any("cumulative" in l for l in labels), labels
     assert not any("observed" in l for l in labels), labels
+
+
+# ---- blank model identity must not orphan measurements ----------------------
+# slug() falls back to 'unknown', which is fine inside STATE_DIR but fatal for
+# the widget's filename: Panel.qml's loadCurve returns early on an empty slug,
+# so unknown.txt is data nothing will ever read.
+
+
+def test_export_curve_refuses_blank_name(tmp_path):
+    import pytest
+    with pytest.raises(ValueError, match="blank model name"):
+        omabench.export_curve("", [], curves_dir=str(tmp_path))
+    with pytest.raises(ValueError, match="blank model name"):
+        omabench.export_curve("   ", [{"kind": "sweep", "lanes": 1,
+                                       "lane_med": 100.0,
+                                       "cumulative": 100.0}],
+                              curves_dir=str(tmp_path))
+    with pytest.raises(ValueError, match="blank model name"):
+        omabench.export_curve(None, [], curves_dir=str(tmp_path))
+    assert list(tmp_path.iterdir()) == [], "refusal must not leave a file behind"
+
+
+def test_sweep_refuses_nameless_identity_without_generating_load(monkeypatch):
+    called = []
+    monkeypatch.setattr(omabench, "shape",
+                        lambda *a, **k: {"backend": "basalt", "name": "  ",
+                                         "parallel": 4})
+    monkeypatch.setattr(omabench, "engine_state",
+                        lambda *a, **k: called.append("engine") or {})
+    rc = omabench.cmd_sweep(_sweep_args())
+    assert rc == 2, "a nameless model must be refused, not measured"
+    assert called == [], "refusal must happen before any engine request"
+
+
+def test_curve_refuses_nameless_identity_without_querying_engine(monkeypatch):
+    called = []
+    monkeypatch.setattr(omabench, "shape",
+                        lambda *a, **k: {"backend": "basalt", "name": "",
+                                         "parallel": 4})
+    monkeypatch.setattr(omabench, "engine_state",
+                        lambda *a, **k: called.append("engine") or {})
+    rc = omabench.cmd_curve(_curve_args())
+    assert rc == 1
+    assert called == [], "must not query the engine for a file it will not write"
+
+
+def _sweep_args():
+    import argparse
+    return argparse.Namespace(url="http://127.0.0.1:1", lanes="1", runs=1,
+                              tokens=8, temperature=0.0, timeout=5, wait=1,
+                              no_metrics=True, model="m")
+
+
+def _curve_args():
+    import argparse
+    return argparse.Namespace(url="http://127.0.0.1:1", min_ratio=0.7,
+                              refresh=False)
