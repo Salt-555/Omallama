@@ -121,6 +121,36 @@ BarWidget {
   property string slotsTotal: ""
   readonly property int switchTimeoutMs: 180000
 
+  // ---- lane shapes (the panel's lane selector) -----------------------------
+  // A lane count is a BOOT-TIME shape: changing it restarts the engine, so this
+  // state deliberately mirrors the model selector's (a polled list of what
+  // actually exists, an optimistic latch while the restart runs, the same
+  // freezes) instead of pretending to be a slider. No number below is computed
+  // from free VRAM inside the widget — `laneShapes` is presets, `bootLanes` is
+  // the engine's own slot count, and `bootCeiling` is omacap's measurement of
+  // what would fit. Every one of them has a source, and none is arithmetic.
+  property var laneShapes: []          // [{lanes:int, name:string, current:bool}]
+  property bool lanesSwitching: false
+  property int laneTarget: 0           // target lane count while a lane switch is in flight
+  // omacap's BOOT ceiling — the largest lane count that plausibly fits at full
+  // context right now. Advisory: it says what would start, not what would be
+  // fast. The measured ceiling is the curve's knee, and the panel labels the
+  // gap rather than blending the two numbers into one confident digit.
+  property int bootCeiling: 0
+  property string ceilingText: ""      // "1.29 GiB/lane" from the probe
+  // The dropdown value the ceiling was priced for. A ceiling is a measurement of
+  // the resident model's headroom, so the panel may only reuse it while that is
+  // still the selected model; otherwise it is shown as stale, not as headroom.
+  property string ceilingFor: ""
+  property string ceilingNote: ""      // why the probe is unknown, if it is
+  // What the engine is actually running, straight from its slot count. Empty
+  // while the engine is down: an unbooted engine has no lane count to show, and
+  // guessing one from the preset would display a number nothing confirms.
+  readonly property int bootLanes: {
+    var n = parseInt(String(slotsTotal).split("/").pop(), 10)
+    return isFinite(n) && n > 0 ? n : 0
+  }
+
   // Theme-driven state colors, matching the first-party pattern
   // (bar.urgent / Color.urgent): urgent for failures, accent while tokens are
   // being produced, foreground while the server is chewing on input, muted for
@@ -253,6 +283,38 @@ BarWidget {
     modelSetProc.running = true
   }
 
+  // ---- lane shapes ---------------------------------------------------------
+  // Two facts the panel's lane selector needs, both from a program rather than
+  // from arithmetic here: which lane shapes EXIST for the selected model
+  // (modelctl.sh shapes — presets are what carry ctx/quant/backend), and what
+  // would FIT if asked for (omacap capacity, worst-of-3 reads).
+  function refreshLanes() {
+    if (!laneShapesProc.running) laneShapesProc.running = true
+  }
+
+  function refreshCeiling() {
+    if (!ceilingProc.running) ceilingProc.running = true
+  }
+
+  // n is a lane count from the dropdown. This is a RESTART, so it reuses the
+  // model switch's freezes verbatim: never during a cardmode handoff (a restart
+  // mid-handoff can leave two owners of the card), never on top of another
+  // control op. modelctl.sh derives the preset, selects it and repoints
+  // modes.json; the restart after it is the same act switchModel performs, so
+  // cardmode's dwell/drain rules and the panel's status line apply unchanged.
+  function requestLanes(n) {
+    if (lanesApplyProc.running || modelSetProc.running || controlProc.running
+        || modeSwitchProc.running || root.cardmodeSwitching === "true") return
+    n = parseInt(n, 10)
+    if (!isFinite(n) || n < 1) return
+    laneTarget = n
+    lanesSwitching = true
+    statusNote = ""
+    lanesApplyProc.command = ["bash", root.pluginDir + "/modelctl.sh",
+                              "lanes", String(n), "--apply"]
+    lanesApplyProc.running = true
+  }
+
   // Dropdown selection key: the preset name straight from model.json when the
   // active model was picked from a preset; the path-back-map only covers
   // presets never selected through the dropdown and path-set models.
@@ -266,6 +328,9 @@ BarWidget {
   function loadModels() {
     if (!modelListProc.running) modelListProc.running = true
     if (!modelCurrentProc.running) modelCurrentProc.running = true
+    // Lane shapes are a function of which model is selected, so anywhere the
+    // model list is re-read, the shape list is stale too.
+    if (!laneShapesProc.running) laneShapesProc.running = true
   }
 
   // ---- panel lifecycle -----------------------------------------------------
@@ -273,11 +338,15 @@ BarWidget {
   readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
   function open() {
     root.loadModels()
+    // The ceiling is a live probe (three reads, the least generous one wins),
+    // so it is taken when someone opens the panel, not on the 2.5 s bar poll.
+    root.refreshCeiling()
     if (panelLoader.item) panelLoader.item.open()
   }
   function close() { if (panelLoader.item) panelLoader.item.close() }
   function togglePanel() {
     root.loadModels()
+    root.refreshCeiling()
     if (panelLoader.item) panelLoader.item.toggle()
   }
   function closeForPopoutSwitch() { if (panelLoader.item) panelLoader.item.closeForPopoutSwitch() }
@@ -336,10 +405,17 @@ BarWidget {
           // the control op has settled means the new model is serving. Both
           // guards matter: while `modelctl set` runs one of them is always
           // true, so a poll landing mid-switch cannot clear the flag early.
-          if (v === "ok" && root.modelSwitching
-              && !modelSetProc.running && !root.controlRunning) {
+          if (v === "ok" && (root.modelSwitching || root.lanesSwitching)
+              && !modelSetProc.running && !lanesApplyProc.running
+              && !root.controlRunning) {
             root.modelSwitching = false
+            root.lanesSwitching = false
+            root.laneTarget = 0
             root.statusNote = ""
+            // The engine came back in a different shape, so model list, lane
+            // shapes, and capacity all need refreshing.
+            Qt.callLater(root.loadModels)
+            Qt.callLater(root.refreshCeiling)
           }
         }
         else if (k === "activity") root.activity = v
@@ -454,6 +530,109 @@ BarWidget {
       if (code !== 0) root.statusNote = "comfy " + (root.comfy === "on" ? "stop" : "start") + " failed (exit " + code + ")"
       Qt.callLater(root.refresh)
     }
+  }
+
+  // ---- lane shape + capacity probes ----------------------------------------
+  Process {
+    id: laneShapesProc
+    command: ["bash", root.pluginDir + "/modelctl.sh", "shapes"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var out = []
+        var lines = String(text || "").split("\n")
+        for (var i = 0; i < lines.length; i++) {
+          var t = lines[i].split("\t")
+          if (t.length < 2) continue
+          var n = parseInt(t[0], 10)
+          if (!isFinite(n) || n < 1) continue
+          out.push({ lanes: n, name: t[1], current: t[2] === "current" })
+        }
+        // Empty is a real answer (a model selected by path with no presets), and
+        // blanking the list is correct for it; keeping the previous model's
+        // shapes after a switch would offer another model's lane counts.
+        root.laneShapes = out
+      }
+    }
+  }
+
+  Process {
+    id: ceilingProc
+    // omacap reads /metrics + /props (and the driver's free memory) three times
+    // and keeps the least generous reading, because the KV partition moves
+    // between reads. Read-only: it starts nothing and loads nothing.
+    command: ["python3", root.pluginDir + "/omacap.py", "capacity", "--json"]
+    stdout: StdioCollector { id: ceilingOut; waitForEnd: true }
+    stderr: StdioCollector { id: ceilingErr; waitForEnd: true }
+    onExited: function(code) {
+      // Remember which selection this was priced for. A ceiling taken while FN
+      // was resident says nothing about Qwen4, and after a switch the panel must
+      // not keep offering the old model's headroom.
+      root.ceilingFor = root.dropdownValue
+      var obj = null
+      if (code === 0) {
+        try { obj = JSON.parse(String(ceilingOut.text || "").trim()) } catch (e) { obj = null }
+      }
+      if (!obj || !isFinite(Number(obj.fit_lanes))) {
+        root.bootCeiling = 0
+        root.ceilingText = ""
+        var err = String((ceilingErr.text || "")).trim()
+        root.ceilingNote = err !== "" ? err : "capacity unknown (engine not reachable)"
+        return
+      }
+      root.bootCeiling = Math.max(0, Math.floor(Number(obj.fit_lanes)))
+      var perLane = Number(obj.per_lane_bytes)
+      root.ceilingText = (isFinite(perLane) && perLane > 0)
+        ? (perLane / 1073741824).toFixed(2) + " GiB/lane" : ""
+      root.ceilingNote = ""
+    }
+  }
+
+  Process {
+    id: lanesApplyProc
+    // modelctl.sh lanes --apply: derive the preset, select it, repoint modes.json.
+    // Exit 0 means the files moved, not that the engine did — the restart below is
+    // the same act a model switch performs, and its failure paths are shared.
+    stderr: StdioCollector { id: lanesApplyErr; waitForEnd: true }
+    onExited: function(code) {
+      if (code === 0) {
+        if (!root.serverControl("restart")) {
+          root.lanesSwitching = false
+          root.laneTarget = 0
+          root.statusNote = "restart skipped — control op busy; press Restart when idle"
+        }
+      } else {
+        root.lanesSwitching = false
+        root.laneTarget = 0
+        var msg = String((lanesApplyErr.text || "")).trim()
+        root.statusNote = msg !== "" ? msg : "lane switch failed (exit " + code + ")"
+        Qt.callLater(root.refreshLanes)
+      }
+    }
+  }
+
+  // A lane switch is a restart with extra steps, so it gets the same watchdog a
+  // model switch has: a shape that never comes up must not pin the panel.
+  Timer {
+    id: lanesWatchdog
+    interval: root.switchTimeoutMs
+    running: root.lanesSwitching
+    onTriggered: {
+      root.lanesSwitching = false
+      root.laneTarget = 0
+      if (root.status !== "ok") root.statusNote = "engine did not come up in the new shape"
+    }
+  }
+
+  // While the panel is open the ceiling follows reality: another client can load
+  // a second model and take the headroom the dropdown just offered.
+  Timer {
+    id: ceilingTimer
+    interval: 60000
+    running: root.opened && !ceilingProc.running
+    repeat: true
+    triggeredOnStart: false
+    onTriggered: root.refreshCeiling()
   }
 
   Process {

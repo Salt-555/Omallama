@@ -37,7 +37,14 @@ install_keep() {
 
 echo "==> installing plugin -> $PLUGIN_DST"
 mkdir -p "$PLUGIN_DST"
-for f in manifest.json BarWidget.qml Panel.qml modelctl.sh monitor.sh modesctl.sh llmlimits.sh llm-door.sh; do
+# omacap.py + omabench.py ship as a PAIR, and both in the non-executable branch on
+# purpose: the lane dropdown runs `python3 …/omacap.py`, which imports omabench for
+# its fetch helper, and Python only looks in the script's own directory. Shipping
+# omacap.py alone reproduces a real 2026-12-06 failure where the panel rendered a
+# ModuleNotFoundError in place of the boot ceiling (the panel printed it instead of
+# blanking, which is the only reason it was noticed). A missing +x is not a bug; a
+# missing ENTRY is (tools/tests/test_modelctl_lanes.py checks both).
+for f in manifest.json BarWidget.qml Panel.qml modelctl.sh monitor.sh modesctl.sh llmlimits.sh llm-door.sh omacap.py omabench.py; do
   case "$f" in
     *.sh)  install_keep "$SRC/plugin/$f" "$PLUGIN_DST/$f" +x ;;
     *)     install_keep "$SRC/plugin/$f" "$PLUGIN_DST/$f" ;;

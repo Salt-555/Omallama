@@ -43,6 +43,8 @@ case "${1:-}" in
     [[ -n "$blob" ]] || { echo "usage: modesctl.sh save '<json>'" >&2; exit 1; }
     # Validate the incoming blob before it touches disk.
     echo "$blob" | jq empty 2>/dev/null || { echo "invalid json" >&2; exit 1; }
+    exec 9>"$MODES.lock" && flock -w 30 9 \
+      || { echo "modesctl: another modes.json write in progress" >&2; exit 1; }
     tmp="$MODES.tmp.$$"
     # Deep merge: existing first, incoming overrides (modes.{llm,gen} nest through).
     jq -s '.[0] * .[1]' "$MODES" <(echo "$blob") > "$tmp"

@@ -69,13 +69,26 @@ PASSIVE_WARN_BYTES = 250 * 1024 * 1024
 # "keep 30 files" again.
 PASSIVE_KEEP = PASSIVE_KEEP_DAYS
 
+def canonical_model_name(name):
+    """Strip a derived lane-width suffix like ' (3 lanes)' from a preset name.
+
+    A lane-width variant ('Flash-Next (3 lanes)') is the same model+runtime as
+    its base preset ('Flash-Next') booted at a different slot count. Speed
+    curves belong to the MODEL, not to each lane-width preset, so passive rows,
+    sweep profiles, and exported curve files share one canonical model identity
+    while per-point shape tags ('262144x3', '262144x4') keep boot provenance.
+    """
+    return re.sub(r"\s*\(\d+\s+lanes?\)\s*$", "", str(name or "")).strip()
+
+
 def slug(name):
     return re.sub(r"[^a-z0-9]+", "-", (name or "unknown").lower()).strip("-")
 
 def shape(model_json=None):
-    """The serving shape from model.json. `parallel` (basalt), `n_parallel`
-    (llama.cpp presets) and `max_running_requests` (sglang) are one idea under
-    three keys; normalise to `parallel`."""
+    """The serving shape from model.json. `parallel` (basalt <=0.5.5),
+    `max_running` (basalt >=0.6.x KV-pool), `n_parallel` (llama.cpp presets)
+    and `max_running_requests` (sglang) are one idea under four keys; normalise
+    to `parallel`."""
     if model_json is None:
         # model.json is written concurrently by modelctl.sh during a model
         # switch, so a truncated read is a routine race, not a bug. Every other
@@ -90,6 +103,11 @@ def shape(model_json=None):
                 "model switch; if a switch was interrupted, restore it before "
                 "measuring. Nothing was written and the server was not touched."
                 % (MODEL_JSON, exc))
+    par = None
+    for k in ("parallel", "max_running", "n_parallel", "max_running_requests"):
+        if model_json.get(k) is not None:
+            par = model_json.get(k)
+            break
     return {
         "name": model_json.get("name") or os.path.basename(model_json.get("model", "")),
         # Case-normalised once here: monitor.sh lowercases this field, cardmode
@@ -100,14 +118,12 @@ def shape(model_json=None):
         "max_context": model_json.get("max_context"),
         "kv": model_json.get("kv"),
         "spec_window": model_json.get("spec_window"),
-        "parallel": model_json.get("parallel",
-                      model_json.get("n_parallel",
-                      model_json.get("max_running_requests"))),
+        "parallel": par,
     }
 
 def profile_name(shape_, slots=None):
     return "{}-ctx{}-slots{}.json".format(
-        slug(shape_.get("name")), shape_.get("max_context"),
+        slug(canonical_model_name(shape_.get("name"))), shape_.get("max_context"),
         slots if slots else shape_.get("parallel"))
 
 def profile_path(shape_, slots=None):
@@ -839,6 +855,7 @@ def export_curve(model_name, points, knee_lane=None, knee_src=None,
     is unreadable by anything. Orphaning real measurements in silence is worse
     than failing here.
     """
+    model_name = canonical_model_name(model_name)
     if not (model_name or "").strip():
         raise ValueError("export_curve: blank model name; refusing to write "
                          "a curve that no panel could ever display")
@@ -963,7 +980,7 @@ def watch_once(base, backend, sh, seen, path, first_pass=False,
     traffic to the last model we were SURE about is how a Qwen4 boot ends up
     raising Flash-Next's knee."""
     st = engine_state(base, backend)
-    tag = {"engine": sh.get("name"), "shape": sh}
+    tag = {"engine": canonical_model_name(sh.get("name")) or sh.get("name"), "shape": sh}
     if identity_stale:
         tag["identity_stale"] = True
         tag["legacy"] = True
@@ -1211,18 +1228,20 @@ def load_passive(model_name=None, include_untagged=False, shape=None):
                         file_engine = rec["engine"]
                     if rec.get("kind") == "req":
                         rows.append(rec)
+            want_canon = canonical_model_name(model_name) if model_name else None
             reqs = []
             for rec in rows:
                 who = _row_attribution(rec, file_engine)
+                who_canon = canonical_model_name(who) if who is not None else None
                 if who is None:
                     if model_name and not include_untagged:
                         continue
                     rec = dict(rec, legacy=True)
                 elif legacy:
                     rec = dict(rec, legacy=True)
-                    if model_name and who != model_name:
+                    if want_canon and who_canon != want_canon:
                         continue
-                elif model_name and who != model_name:
+                elif want_canon and who_canon != want_canon:
                     continue
                 if shape is not None and not _shape_compatible(rec, shape):
                     continue
@@ -1450,11 +1469,44 @@ def combined_curve(sh, slots=None, include_untagged=False, stats=None,
     three independent samples of that lane, and the old rule threw two of them
     away for being alone in their file.
     """
-    prof = load_profile(sh, slots=slots)
     cur_sig = _shape_sig({"max_context": sh.get("max_context"),
                           "parallel": slots or sh.get("parallel")})
-    sweep_pts = [dict(p, shapes=[cur_sig] if cur_sig else [])
-                 for p in prof["curve"]]
+    sweep_pts = []
+    if pool_shapes:
+        # Pool sweep profiles across ALL boot shapes of this canonical model
+        # (e.g. slots3 + slots4) so switching lane width never drops swept points.
+        prefix = slug(canonical_model_name(sh.get("name"))) + "-ctx"
+        seen_paths = set()
+        if os.path.isdir(STATE_DIR):
+            for fn in sorted(os.listdir(STATE_DIR)):
+                if not (fn.startswith(prefix) and fn.endswith(".json")):
+                    continue
+                p_path = os.path.join(STATE_DIR, fn)
+                seen_paths.add(p_path)
+                try:
+                    with open(p_path) as fh:
+                        p_obj = json.load(fh)
+                except (OSError, ValueError):
+                    continue
+                p_id = p_obj.get("identity") or {}
+                # Extract slots from filename as fallback if identity.parallel is missing
+                m_slots = re.search(r"-slots(\d+)\.json$", fn)
+                p_par = p_id.get("parallel")
+                if p_par is None and m_slots:
+                    p_par = int(m_slots.group(1))
+                p_sig = _shape_sig({"max_context": p_id.get("max_context") or sh.get("max_context"),
+                                    "parallel": p_par}) or cur_sig
+                for pt in p_obj.get("curve") or []:
+                    sweep_pts.append(dict(pt, shapes=[p_sig] if p_sig else []))
+        cur_path = profile_path(sh, slots=slots)
+        if cur_path not in seen_paths:
+            prof = load_profile(sh, slots=slots)
+            sweep_pts.extend(dict(p, shapes=[cur_sig] if cur_sig else [])
+                             for p in prof["curve"])
+    else:
+        prof = load_profile(sh, slots=slots)
+        sweep_pts = [dict(p, shapes=[cur_sig] if cur_sig else [])
+                     for p in prof["curve"]]
     raw = load_passive(sh.get("name"), include_untagged=True,
                        shape=None if pool_shapes else sh)
     if stats is not None:
@@ -1708,7 +1760,7 @@ def cmd_curve(args):
                                                                "current_shape",
                                                                False)))
     kn, kn_src = knee(blended, args.min_ratio, with_source=True)
-    print(curve_line(sh.get("name"), blended, kn, kn_src))
+    print(curve_line(canonical_model_name(sh.get("name")), blended, kn, kn_src))
     shapes = stats.get("shapes") or {}
     if stats.get("pooled") and len(shapes) > 1:
         # The card shows pooled lanes and labels them; the terminal reader gets

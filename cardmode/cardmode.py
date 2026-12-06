@@ -249,14 +249,28 @@ class Engine:
     def preset_for_mode(self, cfg: dict, mode: str) -> dict:
         """The shape a mode DECLARES (modes.json -> presets.json). Never from
         model.json: that records what was last selected, which is exactly what
-        an identity check must not vouch for."""
-        name = ((cfg.get("modes") or {}).get(mode) or {}).get("preset")
+        an identity check must not vouch for. If modes.<mode>.lanes is set, it
+        overlays the preset's declared lane key without duplicating presets."""
+        mcfg = (cfg.get("modes") or {}).get(mode) or {}
+        name = mcfg.get("preset")
         if not name:
             return {}
         try:
             for p in json.loads(PRESETS_FILE.read_text()):
                 if p.get("name") == name:
-                    return p
+                    out = dict(p)
+                    lanes = mcfg.get("lanes")
+                    if lanes is not None:
+                        try:
+                            n = int(lanes)
+                        except (TypeError, ValueError):
+                            n = 0
+                        if n >= 1:
+                            for k in ("max_running", "parallel", "n_parallel"):
+                                if out.get(k) is not None:
+                                    out[k] = n
+                                    break
+                    return out
         except Exception:  # noqa: BLE001 - unreadable declaration: no shape gate
             pass
         return {}
@@ -280,7 +294,9 @@ class Engine:
             backend = "sglang" if mode == "llm" else "llama"
         slots = want.get("n_parallel")
         if slots is None:
-            slots = want.get("parallel")  # basalt presets name the same knob parallel
+            slots = want.get("parallel")  # basalt <=0.5.5 presets name the same knob parallel
+        if slots is None:
+            slots = want.get("max_running")  # basalt >=0.6.x KV-pool presets cap slots via max_running
         try:
             # The shapes live in probe.sh (shared with monitor.sh); the policy
             # lives here. Any non-"yes" -- failed scrape, half-booted engine,
@@ -633,7 +649,15 @@ class Engine:
                     log(f"stop returned rc {rc}: {out[:160]} (continuing; the card guard is the sync)")
                 self.wait_gpu_free(need, cfg)
 
-                rc, out = sh("bash", str(MODELCTL), "set", preset)
+                set_cmd = ["bash", str(MODELCTL), "set", preset]
+                mode_lanes = modes[target].get("lanes")
+                if mode_lanes is not None:
+                    try:
+                        if int(mode_lanes) >= 1:
+                            set_cmd += ["--lanes", str(int(mode_lanes))]
+                    except (TypeError, ValueError):
+                        pass
+                rc, out = sh(*set_cmd)
                 if rc != 0:
                     self.st.update(switching=False, phase="", note=f"modelctl set failed: {out}")
                     self.save()
@@ -792,9 +816,18 @@ class Engine:
                     if cur != "gen" or not self.st.get("enabled", True):
                         return
                     if self.unit_active() and self.llm_runtime_evidence(cfg):
-                        preset = (cfg.get("modes") or {}).get("llm", {}).get("preset")
+                        mcfg = (cfg.get("modes") or {}).get("llm") or {}
+                        preset = mcfg.get("preset")
                         if preset:
-                            sh("bash", str(MODELCTL), "set", preset, timeout=60)
+                            adopt_cmd = ["bash", str(MODELCTL), "set", preset]
+                            ml = mcfg.get("lanes")
+                            if ml is not None:
+                                try:
+                                    if int(ml) >= 1:
+                                        adopt_cmd += ["--lanes", str(int(ml))]
+                                except (TypeError, ValueError):
+                                    pass
+                            sh(*adopt_cmd, timeout=60)
                         self.st.update(
                             switching=False,
                             last_switch_ts=time.time(),

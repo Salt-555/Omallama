@@ -2047,3 +2047,40 @@ def test_report_shows_untagged_rows_only_when_asked(monkeypatch, tmp_path,
     out = capsys.readouterr().out
     assert rc == 0
     assert "untagged legacy capture" in out, out
+
+
+def test_canonical_model_name_strips_only_lane_variant_suffix():
+    assert omabench.canonical_model_name("Flash-Next (Basalt, eGPU) (3 lanes)") == "Flash-Next (Basalt, eGPU)"
+    assert omabench.canonical_model_name("Flash-Next (Basalt, eGPU) (1 lane)") == "Flash-Next (Basalt, eGPU)"
+    assert omabench.canonical_model_name("Flash-Next (Basalt, eGPU)") == "Flash-Next (Basalt, eGPU)"
+    assert omabench.canonical_model_name(
+        "Qwen4 cal (Basalt 0.7.0, eGPU, 4 lanes, 262K pool) (5 lanes)"
+    ) == "Qwen4 cal (Basalt 0.7.0, eGPU, 4 lanes, 262K pool)"
+
+
+def test_shape_reads_max_running_as_parallel():
+    sh = omabench.shape({"name": "Qwen4", "backend": "basalt",
+                         "max_context": 262144, "max_running": 5})
+    assert sh["parallel"] == 5
+
+
+def test_speed_curve_is_per_model_across_lane_width_presets(monkeypatch, tmp_path):
+    # Passive rows recorded under the base preset AND sweep profiles from 4-lane
+    # boot must still appear when model.json selects the "(3 lanes)" variant,
+    # and export_curve must write ONE canonical file rather than a -3-lanes file.
+    _curve_env(monkeypatch, tmp_path)
+    sh_4 = {"name": "M", "backend": "basalt", "max_context": 262144, "parallel": 4}
+    omabench.save_profile(
+        {"identity": sh_4,
+         "curve": [{"lanes": 1, "lane_med": 300.0, "cumulative": 300.0, "n": 3, "valid": True},
+                   {"lanes": 4, "lane_med": 60.0, "cumulative": 240.0, "n": 3, "valid": True}]},
+        sh_4, slots=4)
+    _capture(tmp_path / "profiles" / "passive-20261206.jsonl", _rows("M"))
+    sh_3 = {"name": "M (3 lanes)", "backend": "basalt", "max_context": 262144, "parallel": 3}
+    merged = omabench.combined_curve(sh_3, slots=3, pool_shapes=True)
+    lanes = {p["lanes"] for p in merged}
+    assert {1, 4}.issubset(lanes), f"4-lane sweep points dropped on 3-lane boot: {lanes}"
+    blended = omabench.avg_curve(merged)
+    path = omabench.export_curve(sh_3["name"], blended, curves_dir=str(tmp_path / "curves"))
+    assert os.path.basename(path) == "m.txt"
+    assert open(path).read().startswith("M|")

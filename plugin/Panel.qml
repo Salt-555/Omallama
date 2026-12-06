@@ -45,6 +45,9 @@ Panel {
   property var speedCurve: ({present: false, name: "", knee: 0,
                               nSweep: 0, nObs: 0, pts: []})
   property string curveSlugNow: ""
+  function canonicalModelName(name) {
+    return String(name || "").replace(/\s*\(\d+\s+lanes?\)\s*$/i, "").trim()
+  }
   function curveSlug(name) {
     return String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "-")
            .replace(/^-+|-+$/g, "")
@@ -74,7 +77,7 @@ Panel {
     // reads as a permanent 'no curve' with nothing obviously wrong.
     var n = s.modelName !== "" ? s.modelName
                                : String(s.currentModel || "").split("/").pop()
-    var slug = root.curveSlug(n)
+    var slug = root.curveSlug(root.canonicalModelName(n))
     if (slug === "") {
       root.speedCurve = ({present: false, name: "", knee: 0,
                           nSweep: 0, nObs: 0, pts: []})
@@ -136,7 +139,91 @@ Panel {
   // caption so a wrong rejection cannot be mistaken for "never swept".
   property string curveRejectedName: ""
 
-  property bool curvePreviewWanted: false
+  property bool modelHovered: false
+  property bool laneHovered: false
+  readonly property bool curvePreviewWanted: modelHovered || laneHovered
+
+  // ---- lane selector -------------------------------------------------------
+  // Lane counts are BOOT-TIME shapes, not a knob: every entry is a set of full
+  // context lanes, and moving between them restarts llama-server exactly like
+  // switching a model does. That is why this row ends in a Switch button instead
+  // of applying on selection the way the model dropdown does.
+  //
+  // What it is NOT: a filter on the chart. The card always draws the widest shape
+  // ever sampled for this model+runtime, so selecting 2 lanes on Flash-Next still
+  // shows the 4-lane collapse that argues for 2. Sizing the axis to the selection
+  // would let the control hide the evidence behind its own recommendation.
+  //
+  // No VRAM arithmetic lives here. `laneBooted` is the engine's own slot count,
+  // `laneSampled` is the curve file, `laneCeiling` is omacap's probe (and only
+  // while it describes the model on the left of this row), and the knee is
+  // omabench's measurement. This file only arranges numbers it did not compute.
+  property int lanePick: 0             // the dropdown's pending choice (0 = none)
+  readonly property int laneBooted: Number(s.bootLanes) || 0
+  readonly property int laneKnee: (root.speedCurve.present && Number(root.speedCurve.knee) > 0)
+                                  ? Number(root.speedCurve.knee) : 0
+  readonly property int laneSampled: speedCurveChart.sampledLanes
+  readonly property int laneCeiling: (String(s.ceilingFor || "") === String(s.dropdownValue || ""))
+                                     ? (Number(s.bootCeiling) || 0) : 0
+  readonly property int laneOfferMax: Math.max(root.laneBooted, root.laneSampled,
+                                               Math.min(64, root.laneCeiling), 1)
+
+  function curvePointAt(n) {
+    var pts = root.speedCurve.pts || []
+    for (var i = 0; i < pts.length; i++)
+      if (Number(pts[i].lane) === n) return pts[i]
+    return null
+  }
+
+  function shapeExistsAt(n) {
+    var sh = s.laneShapes || []
+    for (var i = 0; i < sh.length; i++)
+      if (Number(sh[i].lanes) === n) return true
+    return false
+  }
+
+  // One row per lane count. The knee is *marked*, never enforced — it is the
+  // measured ceiling, and Salt can still ask for more; the row says what is known
+  // about each choice instead of hiding the choices that are not measured.
+  //
+  // Terse on purpose. The popup is exactly as wide as the trigger, so a
+  // description like "measured up to 4 · boot ceiling ~22" arrives truncated, and
+  // a truncated provenance note reads as no provenance note. The ceiling and its
+  // provenance get their own line under the row, where there is room to wrap.
+  readonly property var laneOptions: {
+    var out = []
+    for (var n = 1; n <= root.laneOfferMax; n++) {
+      var bits = []
+      if (n === root.laneBooted) bits.push("running")
+      if (n === root.laneKnee) bits.push("knee")
+      var pt = root.curvePointAt(n)
+      if (pt) bits.push(pt.cum + " tok/s")
+      else if (n > root.laneSampled) bits.push("unmeasured")
+      out.push({ value: String(n),
+                 // The number alone. The label above the field already says
+                 // "Lanes", and the trigger is narrow: "4 lanes" rendered as
+                 // "4 lan…", which makes the control look broken when it is only
+                 // narrow. Detail belongs in the second line of each row.
+                 label: String(n),
+                 description: bits.join(" · ") })
+    }
+    return out
+  }
+
+  readonly property string laneValue: root.laneBooted > 0 ? String(root.laneBooted) : ""
+
+  // The one line that keeps the two ceilings from being read as one number.
+  readonly property string laneCeilingCaption: {
+    var note = String(s.ceilingNote || "")
+    if (note !== "") return note
+    if (String(s.ceilingFor || "") !== "" && root.laneCeiling === 0)
+      return "capacity probed for " + s.ceilingFor + ", not this model"
+    if (root.laneCeiling <= 0) return "boot ceiling unknown"
+    var cost = String(s.ceilingText || "").replace(" GiB/lane", "G/lane")
+    var t = "fit ~" + root.laneCeiling + (cost !== "" ? " (" + cost + ")" : "")
+    t += " · knee " + (root.laneKnee > 0 ? root.laneKnee : "—")
+    return t
+  }
 
   // ---- cardmode config (gear icon, bottom-right) ---------------------------
   // Edits ~/.config/llama-server/modes.json, cardmode.service's policy file.
@@ -145,6 +232,7 @@ Panel {
   // the patch over the existing file, so unseen keys (urls, ports, tts_*)
   // survive.
   property bool configOpen: false
+  property string configTab: "modes"     // "modes" | "clients"
   property var cfg: ({})                 // parsed modes.json, loaded on open
   property string configNote: ""
   property bool configNoteIsError: false
@@ -184,6 +272,57 @@ Panel {
   // keeps the resample from resetting the field mid-edit.
   property bool cDefaultEdited: false
 
+  // ---- per-mode lane shapes (cardmode presets) ------------------------------
+  // Read from `modelctl.sh mode-lanes`: mode -> {lanes,key,preset,resident}.
+  // Lanes are stored directly on modes.<mode>.lanes in modes.json, so Save is
+  // one atomic modesctl.sh write with zero preset duplication.
+  property var modeLanes: ({})
+  property string cLlmLanes: ""
+  property string cGenLanes: ""
+
+  function modeLaneVal(mode) {
+    return mode === "gen" ? root.cGenLanes : root.cLlmLanes
+  }
+  function setModeLaneVal(mode, v) {
+    if (mode === "gen") root.cGenLanes = String(v)
+    else root.cLlmLanes = String(v)
+  }
+  function modeLaneInfo(mode) {
+    var m = root.modeLanes[mode]
+    return m ? m : ({ lanes: "", key: "unknown", preset: "", resident: false })
+  }
+  function loadModeLanes() {
+    if (modeLanesProc.running) return
+    modeLanesProc.running = true
+  }
+  // What the dropdown may offer, and WHY it stops where it does. The two keys are
+  // different promises: `max_running` (basalt 0.7+) caps slots the elastic KV pool
+  // hands out, and the docs promise a card that cannot hold them "gets fewer, never
+  // a smaller context", so asking high is safe and 64 is the flag's own maximum.
+  // `parallel` (<=0.6) RESERVED a slot count, each holding a whole-context KV, so
+  // an over-ask there is an OOM. Offering the same ladder for both would be a
+  // different failure per key, which is worse than a smaller list.
+  function modeLaneCeiling(mode) {
+    var m = root.modeLaneInfo(mode)
+    if (m.key === "max_running") return 64
+    if (m.key === "parallel" || m.key === "n_parallel") {
+      // Only reuse the measured boot ceiling if it was priced for THIS mode's
+      // model. It is a headroom measurement of the resident model; reusing it for
+      // an asleep preset would credit that model with someone else's capacity.
+      var priced = (m.resident === true && String(s.ceilingFor || "") !== ""
+                    && String(s.ceilingFor) === String(m.preset))
+      var c = Number(s.bootCeiling)
+      if (priced && isFinite(c) && c >= 1) return Math.min(32, Math.floor(c))
+      return 8   // unpriced: a small honest ladder, labelled as unmeasured below
+    }
+    return 0
+  }
+  function modeLaneOptions(mode) {
+    var top = root.modeLaneCeiling(mode)
+    var out = []
+    for (var i = 1; i <= top; i++) out.push(String(i))
+    return out
+  }
   function intOf(v, d) { var n = Number(v); return (v === null || v === undefined || isNaN(n)) ? d : n }
   function presetOf(mode, d) {
     var modes = cfg.modes || {}
@@ -196,6 +335,8 @@ Panel {
   }
   function openConfig() {
     modelDropdown.close()
+    laneDropdown.close()
+    root.configTab = "modes"
     // Safety reset: focus-out events are not delivered to destroyed
     // delegates, so never trust a stale count across a (re)open.
     root.editingFields = 0
@@ -204,6 +345,7 @@ Panel {
     root.configNoteIsError = false
     root.loadConfig()
     root.loadLimits()
+    root.loadModeLanes()
     root.configOpen = true
   }
   function loadLimits() {
@@ -219,6 +361,8 @@ Panel {
   function closeConfig() {
     configPresetLlm.close()
     configPresetGen.close()
+    configLanesLlm.close()
+    configLanesGen.close()
     root.editingFields = 0
     root.limitRows.forEach(function(r) { r.editing = false })
     root.configOpen = false
@@ -244,12 +388,19 @@ Panel {
   function saveConfig() {
     if (configSaveProc.running || limitsSaveProc.running) return
     // modesctl.sh deep-merges, so keys we no longer surface (ready_timeout,
-    // drain/dwell/min-free) keep their current file values.
+    // drain/dwell/min-free) keep their current file values. Lanes live directly
+    // on modes.<mode>.lanes — one atomic write, zero preset duplication.
+    var llmObj = { preset: cLlmPreset }
+    var genObj = { preset: cGenPreset }
+    var llmL = parseInt(cLlmLanes, 10)
+    var genL = parseInt(cGenLanes, 10)
+    if (isFinite(llmL) && llmL >= 1) llmObj.lanes = llmL
+    if (isFinite(genL) && genL >= 1) genObj.lanes = genL
     var patch = {
       gen_idle_minutes: cIdle,
       modes: {
-        llm: { preset: cLlmPreset },
-        gen: { preset: cGenPreset }
+        llm: llmObj,
+        gen: genObj
       }
     }
     configBusy = true
@@ -261,16 +412,9 @@ Panel {
     _limitsSaveWarn = ""
     configSaveProc.command = ["bash", s.pluginDir + "/modesctl.sh", "save", JSON.stringify(patch)]
     configSaveProc.running = true
-    // Limits ride the same Save button. The real rule: configured or edited
-    // rows always write; a fresh (door-seen, never configured) row writes
-    // only when its limit is > 0 — its plain 0 means "inherits the default",
-    // and writing it would pin every seen client to explicit unlimited.
     var limitPatch = {
       default: cDefaultLimit,
       clients: limitRows.reduce(function(acc, r) {
-        // Explicit 0 = unlimited for this client (survives a nonzero
-        // default); dropping the entry would silently push it into the
-        // default tier instead.
         if (r.configured || r.edited || r.limit > 0) acc[r.ip] = r.limit
         return acc
       }, {}),
@@ -282,9 +426,6 @@ Panel {
     }
     limitsSaveProc.command = ["bash", s.pluginDir + "/llmlimits.sh", "apply", JSON.stringify(limitPatch)]
     limitsSaveProc.running = true
-    // Deliberately NOT closing: the save result ("saved" / the error) is
-    // rendered inside the config view, which is invisible once closed. The
-    // old close-on-save made both outcomes silent.
   }
 
   KeyboardPanel {
@@ -304,7 +445,7 @@ Panel {
       // freeze the panel cursor: PanelKeyCatcher runs with Keys.BeforeItem and
       // accepts arrows/Escape/Return, so without this the filter would swallow
       // j/k/h/l/x and Escape would close the panel instead of the popup.
-      blocked: modelDropdown.popupOpen || configPresetLlm.popupOpen || configPresetGen.popupOpen || root.editingFields > 0
+      blocked: modelDropdown.popupOpen || laneDropdown.popupOpen || configPresetLlm.popupOpen || configPresetGen.popupOpen || configLanesLlm.popupOpen || configLanesGen.popupOpen || root.editingFields > 0
       onCloseRequested: { if (root.configOpen) root.closeConfig(); else root.close() }
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
@@ -540,7 +681,17 @@ Panel {
           }
         }
 
-        // ---- model selector -------------------------------------------------
+        // ---- model selector (its own row) ----------------------------------
+        // Width is not a taste question here: a SearchableDropdown popup is
+        // exactly as wide as its trigger (Ui/SearchableDropdown.qml:182,
+        // `width: trigger.width`), and this panel is ~320 logical px across. With
+        // Model, Lanes and Switch on one row the lane field came out ~70 px, so
+        // its list was truncated to the width of a two-digit number — Salt's
+        // "the dropdowns are crowded and you cant read the entries well". Model
+        // keeps the whole row because its preset names are the longest strings in
+        // the panel; the lane count and its Switch take the row underneath, which
+        // is how close a 320 px panel gets to "model left, lanes right" while
+        // still being readable.
         SearchableDropdown {
           id: modelDropdown
           width: parent.width
@@ -557,8 +708,87 @@ Panel {
           // the 2 s timer keeps it fresh while the pointer parks there.
           onHovered: function(on) {
             if (on) root.loadCurve()
-            root.curvePreviewWanted = on
+            root.modelHovered = on
           }
+        }
+
+        // ---- lane shape ------------------------------------------------------
+        // A lane count is a BOOT-TIME shape, and unlike the model dropdown this
+        // row does not apply on selection: a stray click on a number must not be
+        // able to drop a running engine, so the choice waits for the button.
+        Row {
+          id: shapeRow
+          width: parent.width
+          spacing: Style.spacing.controlGap
+
+          SearchableDropdown {
+            id: laneDropdown
+            width: parent.width - laneSwitchBtn.width - parent.spacing
+            label: "Lanes"
+            value: root.laneValue
+            triggerLabel: s.lanesSwitching ? "…" : "—"
+            placeholderText: "Pick a shape…"
+            options: root.laneOptions
+            onHovered: function(on) {
+              if (on) root.loadCurve()
+              root.laneHovered = on
+            }
+            onChanged: function(v) {
+              var n = parseInt(v, 10)
+              root.lanePick = (isFinite(n) && n > 0) ? n : 0
+            }
+            Connections {
+              target: root
+              function onLaneBootedChanged() {
+                root.lanePick = 0
+                laneDropdown.value = root.laneValue
+              }
+            }
+            Connections {
+              target: root.hostWidget
+              function onCurrentModelChanged() { root.lanePick = 0 }
+            }
+          }
+
+          Button {
+            id: laneSwitchBtn
+            readonly property bool lanePending: root.lanePick > 0 && root.lanePick !== root.laneBooted
+            anchors.bottom: parent.bottom
+            width: Math.round(parent.width * 0.34)
+            leftAlign: true
+            selected: lanePending && !s.lanesSwitching
+            foreground: root.barForeground
+            opacity: enabled ? 1.0 : 0.35
+            text: s.lanesSwitching ? "Applying…"
+                  : (lanePending ? "Apply (" + root.lanePick + ")" : "Apply")
+            enabled: !!s.requestLanes && lanePending && !s.lanesSwitching
+                     && !s.modelSwitching && !s.controlRunning && !s.modeSwitchRunning
+                     && s.cardmodeSwitching !== "true"
+            onClicked: s.requestLanes(root.lanePick)
+          }
+        }
+
+        // Which ceilings are which. Left unstated, "max lanes" reads as one
+        // number: omacap's boot ceiling is what would START, the knee is what the
+        // traffic says is worth RUNNING, and the dropdown offers the first while
+        // the card argues for the second.
+        //
+        // It WRAPS instead of eliding. The first pass had elide: ElideRight and
+        // rendered "boot ceiling ~19 lanes (1.23 GiB/lane, worst …" — which cut
+        // off "measured ceiling: knee 2", the half that distinguishes the two
+        // numbers. A truncated disclaimer carries the same lie as no disclaimer,
+        // and the panel has the vertical room to say the whole thing.
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          text: root.laneCeilingCaption
+          visible: text !== ""
+          wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+          horizontalAlignment: Text.AlignLeft
+          color: Qt.darker(root.barForeground, 1.6)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          lineHeight: 1.15
         }
 
         // ---- speed curve tooltip · tok/s vs concurrent lanes --------------
@@ -571,9 +801,9 @@ Panel {
         // theme change (Ui/Panel.qml:22, plugins/bar/Bar.qml:122,2591).
         ToolTip {
           id: speedCurveTip
-          parent: modelDropdown
+          parent: shapeRow
           x: 0
-          y: modelDropdown.height + Style.space(2)
+          y: shapeRow.height + Style.space(2)
 
           // Visible while the pointer is on the Model row, which is the house
           // pattern: Ui/PanelToolTip.qml:6-11 documents binding `visible` to
@@ -602,7 +832,11 @@ Panel {
           // Named form, as the shell itself does in
           // plugins/panels/elsewhen/DaylightStrip.qml under the same imports.
           closePolicy: Popup.NoAutoClose
-          visible: root.curvePreviewWanted
+          // The lane popup and this card want the same rectangle. The popup wins,
+          // without exception: a card that floats over the list someone is trying
+          // to read turns an affordance into an obstruction, and which control's
+          // hover set the flag is not worth arguing about at that moment.
+          visible: root.curvePreviewWanted && !modelDropdown.popupOpen && !laneDropdown.popupOpen
 
           property int chartW: Style.space(230)
 
@@ -630,21 +864,90 @@ Panel {
             implicitHeight: curveCaption.height + Style.space(4)
                             + speedCurveChart.plotH
                             + speedCurveChart.axisRowH + speedCurveChart.legendRowH
+                            + speedCurveChart.provRowH
 
-            // Lane-axis capacity is the number of slots this engine BOOTED with,
-            // published every poll (monitor.sh `slots_total` → BarWidget
-            // .slotsTotal → `s`). That is a constant for the life of the boot,
-            // which is what "derive spacing from a fixed capacity, never from the
-            // point count" actually needs. The previous value here was a guessed
-            // 12, and a 4-slot boot's points then occupied a third of the plot
-            // with the rest blank — which reads as an empty chart rather than a
-            // sparse one. Points past the capacity are dropped by the delegate's
-            // `ok`, never compressed into the plot.
-            readonly property int bootedSlots: {
-              var n = parseInt(s.slotsTotal, 10)
-              isFinite(n) && n >= 1 ? Math.min(12, n) : 4
+            // Slots this engine BOOTED with, published every poll (monitor.sh
+            // `slots_total` → BarWidget `.slotsTotal` → `s`). It used to also set
+            // the chart's lane axis; it no longer does (see lanesMax). What it is
+            // for now is provenance — deciding which curve points came from this
+            // boot and which from another shape — and it stays a constant for the
+            // life of the boot, which is what both uses need.
+            readonly property int bootedSlots: root.laneBooted
+            // The lane axis is the model's SAMPLED history, not this boot's slot
+            // count. Salt, 2026-12-06: "the charts that pop up that we built
+            // should always show the maximum lanes that we have sampled for that
+            // exact model/runtime so if you have 2 lanes selected our chart for FN
+            // would still show 4." Sizing the axis to the live shape would let the
+            // selector hide the very evidence that justifies its own recommendation
+            // — boot 2 lanes and the collapse past lane 2 disappears from the card
+            // that told you to stop at 2. Floor of 2 because one point cannot draw
+            // a line.
+            readonly property int sampledLanes: {
+              var m = 0
+              for (var i = 0; i < root.speedCurve.pts.length; i++) {
+                var pl = root.speedCurve.pts[i].lane
+                if (isFinite(pl)) m = Math.max(m, pl)
+              }
+              return m
             }
-            readonly property int lanesMax: Math.max(2, bootedSlots)
+            readonly property int lanesMax: Math.max(2, sampledLanes)
+            // A lane whose evidence is all from some OTHER boot shape. Shape is
+            // `ctx`x`slots`, and this engine sizes the KV pool at full context per
+            // slot, so a 2-slot boot and a 4-slot boot are different machines for
+            // throughput purposes: halving the KV pool frees gigabytes for an MoE
+            // model's expert cache. Pooling them onto one axis is the ruling;
+            // pretending they are one machine is not. Hence the bracket below.
+            function isForeign(pd) {
+              if (speedCurveChart.bootedSlots <= 0) return false
+              if (!pd || !pd.shapes || pd.shapes.length === 0) return false
+              var suffix = "x" + speedCurveChart.bootedSlots
+              for (var i = 0; i < pd.shapes.length; i++)
+                if (String(pd.shapes[i]).slice(-suffix.length) === suffix)
+                  return false
+              return true
+            }
+            readonly property bool anyForeign: {
+              for (var i = 0; i < root.speedCurve.pts.length; i++)
+                if (speedCurveChart.isForeign(root.speedCurve.pts[i])) return true
+              return false
+            }
+            // Which boots the foreign lanes came from, spelled out rather than
+            // implied, because "some of this is from elsewhere" asks the reader to
+            // trust the card. Sorted so the label never reshuffles itself between
+            // refreshes.
+            readonly property string foreignSigs: {
+              var out = []
+              for (var i = 0; i < root.speedCurve.pts.length; i++) {
+                var pd = root.speedCurve.pts[i]
+                if (!speedCurveChart.isForeign(pd)) continue
+                var sh = pd.shapes || []
+                for (var j = 0; j < sh.length; j++)
+                  if (out.indexOf(sh[j]) < 0) out.push(sh[j])
+              }
+              return out.sort().join("/")
+            }
+            // Vertical room for that label, and only when there is something to
+            // say: an empty row under a curve with no pooled boots is a gap that
+            // reads as missing data.
+            readonly property int provRowH: anyForeign ? Style.space(24) : 0
+            // The bracket spans the foreign LANES, not the whole axis, so it
+            // points at the lanes it qualifies instead of captioning the chart.
+            readonly property int firstForeignLane: {
+              var m = 0
+              for (var i = 0; i < root.speedCurve.pts.length; i++) {
+                var p = root.speedCurve.pts[i]
+                if (isForeign(p) && (m === 0 || p.lane < m)) m = p.lane
+              }
+              return m
+            }
+            readonly property int lastForeignLane: {
+              var m = 0
+              for (var i = 0; i < root.speedCurve.pts.length; i++) {
+                var p = root.speedCurve.pts[i]
+                if (isForeign(p) && p.lane > m) m = p.lane
+              }
+              return m
+            }
             // Height is a popup's cheapest currency. 44 px compressed the whole
             // 0..peak range into ~33 px of travel, so a 306-vs-59 collapse read
             // as a gentle slope. Style.space() so it grows with the theme's font
@@ -930,6 +1233,55 @@ Panel {
               }
             }
 
+            // Which boots the foreign lanes were measured on. A bracket under
+            // just those lanes, because the fact worth stating is not "some of
+            // this is elsewhere" but "lanes 3 and 4 are from a 262144x2 boot".
+            // The first attempt at this was an 8.5 px dagger on the lane number:
+            // in a 3x crop of the rendered card the axis digits came back with no
+            // mark on them at all. Evidence that cannot be seen asserts nothing,
+            // so it got a row of its own and the card pays 24 px for it.
+            Item {
+              id: curveProv
+              visible: speedCurveChart.anyForeign && root.speedCurve.present
+              x: 0
+              y: curvePlot.y + curvePlot.height + 2 + speedCurveChart.axisRowH
+              width: speedCurveChart.width
+              height: speedCurveChart.provRowH
+              readonly property real half: speedCurveChart.laneStep / 2
+              readonly property real x1: Math.max(
+                  0, speedCurveChart.plotInset
+                  + speedCurveChart.laneStep
+                    * (speedCurveChart.firstForeignLane - 1) - half)
+              readonly property real x2: Math.min(
+                  width, speedCurveChart.plotInset
+                  + speedCurveChart.laneStep
+                    * (speedCurveChart.lastForeignLane - 1) + half)
+
+              Rectangle {
+                x: curveProv.x1; y: 0
+                width: Math.max(0, curveProv.x2 - curveProv.x1); height: 1
+                color: root.barForeground; opacity: 0.45
+              }
+              Rectangle {
+                x: curveProv.x1; y: 0; width: 1; height: 4
+                color: root.barForeground; opacity: 0.45
+              }
+              Rectangle {
+                x: Math.max(0, curveProv.x2 - 1); y: 0; width: 1; height: 4
+                color: root.barForeground; opacity: 0.45
+              }
+              Text {
+                x: Math.max(0, Math.round((curveProv.x1 + curveProv.x2) / 2
+                                          - implicitWidth / 2))
+                y: 6
+                text: speedCurveChart.foreignSigs + " boot"
+                color: root.barForeground
+                opacity: 0.55
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+            }
+
             // Which mark is which. The filled dot and the hollow ring sit at
             // different heights for the same lane, and nothing on the card used
             // to say that one is per-lane throughput and the other is the
@@ -939,6 +1291,7 @@ Panel {
               id: curveLegend
               x: 0
               y: curvePlot.y + curvePlot.height + 2 + speedCurveChart.axisRowH
+                 + speedCurveChart.provRowH
               spacing: Style.space(3)
               visible: root.speedCurve.present
 
@@ -1023,6 +1376,8 @@ Panel {
               // forever. Its own last note is history too.
               : String(s.cardmodePhase || "") !== "" ? s.cardmodePhase
               : !!s.statusNote ? s.statusNote
+              : s.lanesSwitching
+              ? "Reloading " + (Number(s.laneTarget) > 0 ? s.laneTarget + " lanes…" : "lanes…")
               : s.modelSwitching
               ? "Reloading " + (s.currentModel ? String(s.currentModel).split("/").pop() : "…")
               : s.controlRunning ? "Working…"
@@ -1044,50 +1399,32 @@ Panel {
         }
 
         // ---- controls --------------------------------------------------------
-        // Buttons gate on the systemd unit state, not health: while a model is
-        // loading (unit active, /health not yet ok) Stop/Restart must stay
-        // reachable. Start gates on health so a loading server isn't offered
-        // a no-op start.
+        // Start and Stop are mutually exclusive, so one state-aware button sits
+        // beside Restart. Keeps engine lifecycle a clean 2-up row distinct from
+        // the 3-up service toggles below.
         Row {
           width: parent.width
           spacing: Style.spacing.controlGap
 
           Button {
-            text: "Start"
+            text: s.serviceActive ? "Stop" : "Start"
             leftAlign: true
-            // Three per row: "Smart: off" needs more than a quarter of 320px.
-            width: (parent.width - parent.spacing * 2) / 3
+            width: (parent.width - parent.spacing) / 2
             foreground: root.barForeground
-            // qs.Ui.Button has no disabled visual — dim it explicitly so an
-            // unavailable action reads as unavailable (house pattern:
-            // PanelActionButton dims to Qt.darker when !enabled).
             opacity: enabled ? 1.0 : 0.35
-            // Never offer Start while cardmode owns the handoff: the unit
-            // reads "deactivating" mid-switch, which used to light this button
-            // up exactly when pressing it could start a second owner.
-            enabled: s.status !== "ok" && !s.serviceActive
-                     && s.cardmodeSwitching !== "true" && !s.modeSwitchRunning
-            onClicked: s.serverControl("start")
+            enabled: s.cardmodeSwitching !== "true" && !s.controlRunning
+                     && !s.modeSwitchRunning && (s.serviceActive || s.status !== "ok")
+            onClicked: s.serverControl(s.serviceActive ? "stop" : "start")
           }
           Button {
             text: "Restart"
             leftAlign: true
-            width: (parent.width - parent.spacing * 2) / 3
+            width: (parent.width - parent.spacing) / 2
             foreground: root.barForeground
             opacity: enabled ? 1.0 : 0.35
             enabled: s.serviceActive && s.cardmodeSwitching !== "true"
                      && !s.controlRunning && !s.modeSwitchRunning
             onClicked: s.serverControl("restart")
-          }
-          Button {
-            text: "Stop"
-            leftAlign: true
-            width: (parent.width - parent.spacing * 2) / 3
-            foreground: root.barForeground
-            opacity: enabled ? 1.0 : 0.35
-            enabled: s.serviceActive && s.cardmodeSwitching !== "true"
-                     && !s.controlRunning && !s.modeSwitchRunning
-            onClicked: s.serverControl("stop")
           }
         }
 
@@ -1205,66 +1542,148 @@ Panel {
           }
         }
 
-        // ---- idle timer ---------------------------------------------------
-        NumberField {
-          width: parent.width
-          label: "Idle timer (min, gen -> llm)"
-          from: 1
-          to: 1440
-          stepSize: 5
-          value: root.cIdle
-          onModified: function(v) { root.cIdle = v }
-        }
-
-        // ---- per-mode model pickers ---------------------------------------
-        SearchableDropdown {
-          id: configPresetLlm
-          width: parent.width
-          label: "LLM mode model"
-          value: root.cLlmPreset
-          options: s.modelOptions || []
-          triggerLabel: root.cLlmPreset ? "" : "Select LLM model"
-          onChanged: function(v) { root.cLlmPreset = v }
-        }
-        SearchableDropdown {
-          id: configPresetGen
-          width: parent.width
-          label: "Gen mode model"
-          value: root.cGenPreset
-          options: s.modelOptions || []
-          triggerLabel: root.cGenPreset ? "" : "Select gen model"
-          onChanged: function(v) { root.cGenPreset = v }
-        }
-
-        // ---- per-client lane limits (LLM door) ------------------------------
-        // One row per client seen on the doors (or pinned by hand), each with
-        // a lane cap. 0 = unlimited. Applied on Save: llmlimits.sh writes the
-        // state file and the queueing gateway (:6962) re-reads it on every
-        // request — no reload.
+        // ---- config tabs: Modes | Clients ---------------------------------
         Row {
           width: parent.width
-          spacing: Style.space(6)
+          spacing: Style.spacing.controlGap
+          Button {
+            text: "Modes"
+            leftAlign: true
+            width: (parent.width - parent.spacing) / 2
+            selected: root.configTab === "modes"
+            foreground: root.barForeground
+            onClicked: root.configTab = "modes"
+          }
+          Button {
+            text: "Clients"
+            leftAlign: true
+            width: (parent.width - parent.spacing) / 2
+            selected: root.configTab === "clients"
+            foreground: root.barForeground
+            onClicked: root.configTab = "clients"
+          }
+        }
+
+        // ---- Modes tab ----------------------------------------------------
+        Column {
+          width: parent.width
+          spacing: Style.spacing.controlGap
+          visible: root.configTab === "modes"
+
+          NumberField {
+            width: parent.width
+            label: "Idle timer (min, gen -> llm)"
+            from: 1
+            to: 1440
+            stepSize: 5
+            value: root.cIdle
+            onModified: function(v) { root.cIdle = v }
+          }
+
+          // ---- LLM mode: Model + Lanes on one row -------------------------
           Text {
-            width: parent.width - doorBtn.width - parent.spacing
-            anchors.verticalCenter: parent.verticalCenter
-            elide: Text.ElideRight
-            text: "Client lane limits · LLM"
+            width: parent.width
+            text: root.modeLaneInfo("llm").resident ? "LLM mode · active" : "LLM mode"
             color: root.barForeground
             font.family: Style.font.family
             font.pixelSize: Style.font.bodySmall
             font.bold: true
           }
-          Button {
-            id: doorBtn
-            text: root.doorState === "on" ? "Door: on" : "Door: off"
-            leftAlign: true
-            selected: root.doorState === "on"
-            foreground: root.barForeground
-            enabled: !doorProc.running
-            opacity: enabled ? 1.0 : 0.35
-            onClicked: root.toggleDoor()
+          Row {
+            width: parent.width
+            spacing: Style.spacing.controlGap
+            SearchableDropdown {
+              id: configPresetLlm
+              width: parent.width - configLanesLlm.width - parent.spacing
+              label: "Model"
+              value: root.cLlmPreset
+              options: s.modelOptions || []
+              triggerLabel: root.cLlmPreset ? "" : "Select LLM model"
+              onChanged: function(v) { root.cLlmPreset = v }
+              Connections {
+                target: root
+                function onCLlmPresetChanged() { configPresetLlm.value = root.cLlmPreset }
+              }
+            }
+            SearchableDropdown {
+              id: configLanesLlm
+              width: Math.round(parent.width * 0.27)
+              anchors.bottom: parent.bottom
+              label: "Lanes"
+              value: root.cLlmLanes
+              options: root.modeLaneOptions("llm")
+              triggerLabel: root.cLlmLanes === "" ? "—" : ""
+              onChanged: function(v) { root.setModeLaneVal("llm", v) }
+              Connections {
+                target: root
+                function onCLlmLanesChanged() { configLanesLlm.value = root.cLlmLanes }
+              }
+            }
+          }
+
+          // ---- Gen mode: Model + Lanes on one row -------------------------
+          Item { width: 1; height: Style.space(2) }
+          Text {
+            width: parent.width
+            text: root.modeLaneInfo("gen").resident ? "Gen mode · active" : "Gen mode"
+            color: root.barForeground
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            font.bold: true
+          }
+          Row {
+            width: parent.width
+            spacing: Style.spacing.controlGap
+            SearchableDropdown {
+              id: configPresetGen
+              width: parent.width - configLanesGen.width - parent.spacing
+              label: "Model"
+              value: root.cGenPreset
+              options: s.modelOptions || []
+              triggerLabel: root.cGenPreset ? "" : "Select gen model"
+              onChanged: function(v) { root.cGenPreset = v }
+              Connections {
+                target: root
+                function onCGenPresetChanged() { configPresetGen.value = root.cGenPreset }
+              }
+            }
+            SearchableDropdown {
+              id: configLanesGen
+              width: Math.round(parent.width * 0.27)
+              anchors.bottom: parent.bottom
+              label: "Lanes"
+              value: root.cGenLanes
+              options: root.modeLaneOptions("gen")
+              triggerLabel: root.cGenLanes === "" ? "—" : ""
+              onChanged: function(v) { root.setModeLaneVal("gen", v) }
+              Connections {
+                target: root
+                function onCGenLanesChanged() { configLanesGen.value = root.cGenLanes }
+              }
+            }
           }
         }
+
+        // ---- Clients tab (LLM door + per-client lane limits) --------------
+        Column {
+          width: parent.width
+          spacing: Style.spacing.controlGap
+          visible: root.configTab === "clients"
+
+          Row {
+            width: parent.width
+            spacing: Style.space(6)
+            Button {
+              id: doorBtn
+              text: root.doorState === "on" ? "Door: on" : "Door: off"
+              leftAlign: true
+              selected: root.doorState === "on"
+              foreground: root.barForeground
+              enabled: !doorProc.running
+              opacity: enabled ? 1.0 : 0.35
+              onClicked: root.toggleDoor()
+            }
+          }
         Text {
           width: parent.width
           visible: root.doorState !== "on"
@@ -1417,6 +1836,7 @@ Panel {
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall
         }
+        }
 
         // ---- save feedback ------------------------------------------------
         Text {
@@ -1528,7 +1948,7 @@ Panel {
         // throws away (boot shape, or the full model path) inside the line, and
         // that is a format change on both sides, deliberately not attempted in a
         // pass where nothing can be rendered to check it.
-        if (root.curveSlug(f[0] || "") !== root.curveSlugNow) {
+        if (root.curveSlug(root.canonicalModelName(f[0] || "")) !== root.curveSlugNow) {
           // A rejection has to look different from an un-swept model, or a false
           // positive here is indistinguishable from "go run sweep" forever, with
           // no error anywhere. The name is kept for the caption and the console.
@@ -1546,8 +1966,17 @@ Panel {
           var t = f[i].trim().split(/\s+/)
           if (t.length < 3) continue
           var ln = parseFloat(t[0]), rt = parseFloat(t[1]), cm = parseFloat(t[2])
+          // Field 3 of a point (the fourth token) names the boot shape(s) the
+          // evidence came from — "262144x4", or "262144x2+262144x4" when that
+          // lane was sampled on both. "-" means the producer did not record it.
+          // Appended after the three fields the card has always read, so an
+          // older panel draws an identical curve.
+          var sh = []
+          if (t.length > 3 && t[3] && t[3] !== "-")
+            sh = t[3].split("+")
           if (isFinite(ln) && ln > 0 && isFinite(rt) && rt > 0)
-            pts.push({lane: ln, rate: rt, cum: isFinite(cm) && cm > 0 ? cm : rt})
+            pts.push({lane: ln, rate: rt, cum: isFinite(cm) && cm > 0 ? cm : rt,
+                      shapes: sh})
         }
         // field 3 is "n_sweep n_obs" (blended-curve provenance); points
         // begin at field 4.
@@ -1702,13 +2131,47 @@ Panel {
     onExited: function(code) {
       var out = String((configSaveOut.text || "")).trim()
       if (code === 0) {
-        // reload so the fields reflect the file (and drop any rejected input)
         root.loadConfig()
+        root.loadModeLanes()
       } else {
         var err = String((configSaveErr.text || "")).trim()
         root._configSaveErr = err !== "" ? err : (out !== "" ? out : "save failed (exit " + code + ")")
       }
       root.finishSave()
+    }
+  }
+
+  // ---- per-mode lane shapes -------------------------------------------------
+  Process {
+    id: modeLanesProc
+    command: ["bash", s.pluginDir + "/modelctl.sh", "mode-lanes"]
+    stderr: StdioCollector { id: modeLanesErr; waitForEnd: true }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        // TSV: mode \t lanes \t key \t preset \t resident
+        var out = {}
+        var lines = String(text || "").split("\n")
+        for (var i = 0; i < lines.length; i++) {
+          var f = lines[i].split("\t")
+          if (f.length < 3 || f[0].trim() === "") continue
+          out[f[0].trim()] = {
+            lanes: (f[1] || "").trim(),
+            key: (f[2] || "").trim(),
+            preset: (f[3] || "").trim(),
+            resident: (f[4] || "").trim() === "resident"
+          }
+        }
+        if (Object.keys(out).length === 0) {
+          var err = String((modeLanesErr.text || "")).trim()
+          root.configNoteIsError = true
+          root.configNote = "could not read lane shapes" + (err !== "" ? ": " + err : "")
+          return
+        }
+        root.modeLanes = out
+        root.cLlmLanes = out.llm ? String(out.llm.lanes || "") : ""
+        root.cGenLanes = out.gen ? String(out.gen.lanes || "") : ""
+      }
     }
   }
 }

@@ -685,7 +685,7 @@ printf 'req_deferred=%s\n' "$defer"
 # so the two can never disagree.
 slots_total="${basalt_slots_total:-}"
 if [[ -z "$slots_total" ]]; then
-  slots_total=$(jq -r '.parallel // .n_parallel // .max_running_requests // empty' "$CFG/model.json" 2>/dev/null || true)
+  slots_total=$(jq -r '.parallel // .max_running // .n_parallel // .max_running_requests // empty' "$CFG/model.json" 2>/dev/null || true)
 fi
 printf 'slots_used=%s\n' "$proc"
 printf 'slots_total=%s\n' "$slots_total"
