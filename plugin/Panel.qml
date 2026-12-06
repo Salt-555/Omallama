@@ -104,16 +104,28 @@ Panel {
     if (!stamp) {
       return ""
     }
-    var hrs = Math.round((Date.now() / 1000 - stamp) / 3600)
-    if (hrs < -1) {
+    var secs = Date.now() / 1000 - stamp
+    if (secs < -120) {
       // Clock skew, or a stamp in milliseconds. Saying "just now" here would
       // assert freshness for a curve that may be years old, which is the one
       // thing worse than no age.
       return " · clock skew?"
     }
-    if (hrs < 1) {
+    if (secs < 0) secs = 0
+    // Minutes, not hours. This used to be Math.round(secs/3600) with `hrs < 1`
+    // -> "just now", which meant an export up to ~90 minutes stale announced
+    // itself as current — measured: an export stamped 1120 s ago rendered
+    // "just now" while its numbers had already drifted a full lane's worth
+    // (306 -> 300 tok/s at lane 1). A stale curve is fine as long as the card
+    // says so; the caption is the only place that can.
+    var mins = Math.round(secs / 60)
+    if (mins < 2) {
       return " · just now"
     }
+    if (mins < 60) {
+      return " · " + mins + "m ago"
+    }
+    var hrs = Math.round(mins / 60)
     if (hrs < 48) {
       return " · " + hrs + "h ago"
     }
