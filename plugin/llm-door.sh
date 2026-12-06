@@ -59,7 +59,12 @@ EOF
 
 hup() {
   if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
-    /usr/sbin/nginx -t -p "$PREFIX" -c "$NGINX_CONF" >/dev/null
+    # errexit is suppressed inside a function called from `if hup; then`, so a
+    # failing -t must be checked explicitly or we HUP a rejected door file and
+    # enable's rollback branch never runs. Same gate llmlimits.sh uses.
+    if ! /usr/sbin/nginx -t -p "$PREFIX" -c "$NGINX_CONF" >/dev/null; then
+      return 1
+    fi
     kill -HUP "$(cat "$PIDFILE")"
   else
     echo "cardmode nginx not running; door file written, takes effect on start" >&2
@@ -133,7 +138,7 @@ case "${1:-}" in
     fi
     ips=$(discover_ips 2>/dev/null || true)
     [[ -n "$ips" ]] || { echo "llm-door render: no addresses found; leaving door file untouched" >&2; exit 0; }
-    if [[ "$(grep -cE '^[[:space:]]*listen ' "$DOOR" 2>/dev/null || echo 0)" -gt 0 ]] \
+    if grep -qE '^[[:space:]]*listen ' "$DOOR" 2>/dev/null \
        && [[ "$(grep -oE 'listen [0-9.]+' "$DOOR" | awk '{print $2}' | sort | tr '\n' ' ')" \
           == "$(echo "$ips" | sort | tr '\n' ' ')" ]]; then
       exit 0  # unchanged; don't touch the file (no pointless HUP bait)
@@ -148,9 +153,16 @@ case "${1:-}" in
     # Idempotent: once enabled, THIS nginx holds the addresses, so a bind test
     # would refuse our own regenerate. If the listen set already matches, just
     # re-render and reload.
-    if [[ "$(grep -cE '^[[:space:]]*listen ' "$DOOR" 2>/dev/null || echo 0)" -gt 0 ]]; then
+    if grep -qE '^[[:space:]]*listen ' "$DOOR" 2>/dev/null; then
+      cp -a "$DOOR" "$DOOR.prev" 2>/dev/null || true
       write_door "$ips"
-      hup && echo "door re-rendered on: $(echo "$ips" | tr '\n' ' ')"
+      if hup; then
+        echo "door re-rendered on: $(echo "$ips" | tr '\n' ' ')"
+      else
+        [[ -f "$DOOR.prev" ]] && mv "$DOOR.prev" "$DOOR"
+        echo "nginx -t rejected the door config; previous state kept" >&2
+        exit 1
+      fi
       exit 0
     fi
     for ip in $ips; do
@@ -175,8 +187,15 @@ case "${1:-}" in
     fi
     ;;
   disable)
-    echo "$EMPTY_NOTE" > "$DOOR"
-    hup && echo "door disabled — external :6969 no longer listens"
+    cp -a "$DOOR" "$DOOR.prev" 2>/dev/null || true
+    printf '%s\n' "$EMPTY_NOTE" > "$DOOR.tmp.$$" && mv "$DOOR.tmp.$$" "$DOOR"
+    if hup; then
+      echo "door disabled — external :6969 no longer listens"
+    else
+      [[ -f "$DOOR.prev" ]] && mv "$DOOR.prev" "$DOOR"
+      echo "nginx -t rejected the door config; previous state kept" >&2
+      exit 1
+    fi
     ;;
   status)
     if grep -qE '^[[:space:]]*listen ' "$DOOR" 2>/dev/null; then
@@ -186,7 +205,7 @@ case "${1:-}" in
     fi
     ;;
   *)
-    echo "usage: llm-door.sh {enable|disable|status}" >&2
+    echo "usage: llm-door.sh {enable|disable|status|render}" >&2
     exit 1
     ;;
 esac

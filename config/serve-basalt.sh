@@ -48,13 +48,12 @@ MODELS_DIR="$BASALT_ROOT/models"
 APPDATA="$BASALT_ROOT/appdata"
 CFGFILE="$APPDATA/basalt_config.json"
 
-DEFAULT_PACK="$MODELS_DIR/Qwen3.8-FN-NVFP4-DQ6_K.basalt"
-
 # --- active pack ------------------------------------------------------------
+# No silent default: an empty/missing .model falls into the existence check
+# below and refuses, the same no-guess rule serve.sh and serve-gufo keep.
 TARGET=$(jq -r '.model // empty' "$MODEL_CONF" 2>/dev/null || true)
-[[ -n "$TARGET" ]] || TARGET="$DEFAULT_PACK"
 if [[ ! -f "$TARGET" ]]; then
-  echo "serve-basalt: pack not found: $TARGET" >&2
+  echo "serve-basalt: no pack selected or pack not found: '${TARGET:-<none in model.json>}'" >&2
   exit 1
 fi
 case "$TARGET" in
@@ -78,6 +77,10 @@ jq --arg model "$CONTAINER_PACK" --arg alias "$SERVED_NAME" --argjson port "$POR
       models: [ { model: $model, alias: $alias }
         + (if $m.kv             != null then { kv: $m.kv } else {} end)
         + (if $m.parallel       != null then { parallel: $m.parallel } else {} end)
+        # KV-pool models (qwen4exp since basalt 0.6.x) refuse a slot count:
+        # "pool takes max-running and refuses parallel" (serve/config.py).
+        # Presets for those declare max_running instead of parallel.
+        + (if $m.max_running    != null then { "max-running": $m.max_running } else {} end)
         + (if $m.vision         != null then { vision: $m.vision } else {} end)
         + (if $m.slot_full_context != null then { "slot-full-context": $m.slot_full_context } else {} end)
         + (if $m.fit_max_tokens != null then { "fit-max-tokens": $m.fit_max_tokens } else {} end) ],
@@ -93,15 +96,19 @@ jq --arg model "$CONTAINER_PACK" --arg alias "$SERVED_NAME" --argjson port "$POR
         + (if $m.ram_reserve_mib     != null then { "ram-reserve-mib": $m.ram_reserve_mib } else {} end)
         + (if $m.vram_reserve_mib    != null then { "vram-reserve-mib": $m.vram_reserve_mib } else {} end)
         + (if $m.kv_resident         != null then { "kv-resident": $m.kv_resident } else {} end)
-        + (if $m.prompt_cache        != null then { "prompt-cache": $m.prompt_cache } else {} end) ),
+        + (if $m.prompt_cache        != null then { "prompt-cache": $m.prompt_cache } else {} end)
+        + (if $m.conversation_cache_mib      != null then { "conversation-cache-mib": $m.conversation_cache_mib } else {} end)
+        + (if $m.conversation_cache_slots    != null then { "conversation-cache-slots": $m.conversation_cache_slots } else {} end)
+        + (if $m.conversation_cache_min_free_mib != null then { "conversation-cache-min-free-mib": $m.conversation_cache_min_free_mib } else {} end)
+        + (if $m.conversation_cache_disk_mib != null then { "conversation-cache-disk-mib": $m.conversation_cache_disk_mib } else {} end) ),
       server: { port: $port }
-    }' "$MODEL_CONF" > "$CFGFILE.tmp"
+    }' "$MODEL_CONF" > "$CFGFILE.tmp.$$"
 # Validate the render BEFORE replacing the previous good config: cardmode
 # reads basalt_config.json as the running pack's identity, so a malformed
 # render must never displace the good file. jq -e exits non-zero here and
 # set -e aborts the boot with the old config intact.
-jq -e . "$CFGFILE.tmp" >/dev/null
-mv "$CFGFILE.tmp" "$CFGFILE"
+jq -e . "$CFGFILE.tmp.$$" >/dev/null
+mv "$CFGFILE.tmp.$$" "$CFGFILE"
 
 # The journal is the only forensic trail for a load: print the shape it will
 # boot with, exactly as written.

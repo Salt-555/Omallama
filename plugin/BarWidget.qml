@@ -55,7 +55,9 @@ BarWidget {
   property string serviceState: ""
   readonly property bool serviceActive: serviceState === "active" || serviceState === "activating"
   readonly property bool serviceFailed: serviceState === "failed"
-  // "137/exit-code" while failed, empty otherwise (monitor key "exit").
+  // monitor key "exit": "<ExecMainStatus> <Result>" space-joined while
+  // failed (monitor.sh builds it as "${_code:-?} ${_res:-?}", so e.g.
+  // "137 exit-code"); empty otherwise.
   property string serviceExit: ""
 
   // cardmode smart-switch flag (monitor key "smart"): on = comfy prompts are
@@ -63,6 +65,7 @@ BarWidget {
   // gate passes prompts through and the idle revert stands down. Toggling
   // never unloads anything — residency stays llama-server's job (Stop).
   property string smart: "off"
+  readonly property bool smartToggleRunning: smartProc.running
   // tiny-voca TTS on the CPU (monitor key "tts"): a separate user
   // unit on :8880 with its own lifecycle, independent of llm/gen cardmode.
   property string tts: "off"
@@ -177,13 +180,17 @@ BarWidget {
     return "llm"
   }
 
+  // Returns false when a control op is already running (the click was
+  // dropped) and true when the action was dispatched — modelSetProc needs the
+  // difference; a dropped restart silently swallows a model switch.
   function serverControl(action) {
-    if (controlProc.running) return
+    if (controlProc.running) return false
     controlRunning = true
     controlAction = action
     statusNote = ""
     controlProc.command = ["systemctl", "--user", action, "llama-server.service"]
     controlProc.running = true
+    return true
   }
 
   // Flip the cardmode smart-switcher (gate hold + auto handoff). Local HTTP,
@@ -232,7 +239,10 @@ BarWidget {
 
   // sel is a preset name or path; modelctl.sh resolves either.
   function switchModel(sel) {
-    if (modelSetProc.running || controlProc.running) return
+    // Freeze during a cardmode handoff too: a model switch restarts
+    // llama-server, and a restart mid-handoff can start a second owner of
+    // the card (same freeze switchMode's guards enforce from the other side).
+    if (modelSetProc.running || controlProc.running || modeSwitchProc.running || root.cardmodeSwitching === "true") return
     currentModel = sel
     // Clear the polled preset name so the dropdown reflects the optimistic
     // selection during the switch instead of the previous model.
@@ -327,7 +337,7 @@ BarWidget {
           // guards matter: while `modelctl set` runs one of them is always
           // true, so a poll landing mid-switch cannot clear the flag early.
           if (v === "ok" && root.modelSwitching
-              && !root.modelSetProc.running && !root.controlRunning) {
+              && !modelSetProc.running && !root.controlRunning) {
             root.modelSwitching = false
             root.statusNote = ""
           }
@@ -346,8 +356,8 @@ BarWidget {
         else if (k === "slots_used") root.slotsUsed = v
         else if (k === "slots_total") root.slotsTotal = v
         else if (k === "req_deferred") root.reqDeferred = v
-        else if (k === "model") { root.model = v; root.currentModel = v }
-        else if (k === "name") root.modelName = v
+        else if (k === "model") { root.model = v; if (!modelSetProc.running) root.currentModel = v }
+        else if (k === "name") { if (!modelSetProc.running) root.modelName = v }
         else if (k === "vram") root.vramUsed = parseFloat(v) || 0
         else if (k === "vram_total") root.vramTotal = parseFloat(v) || 0
         else if (k === "service") root.serviceState = v
@@ -403,7 +413,14 @@ BarWidget {
     stderr: StdioCollector { id: modelSetErr; waitForEnd: true }
     onExited: function(code) {
       if (code === 0) {
-        root.serverControl("restart")
+        // This restart IS the switch (model.json is already written): if a
+        // control op is busy, serverControl drops the call and the panel
+        // would show the new model while the old process still serves it.
+        // Surface it and unstick the switching latch instead.
+        if (!root.serverControl("restart")) {
+          root.modelSwitching = false
+          root.statusNote = "restart skipped — control op busy; press Restart when idle"
+        }
       } else {
         root.modelSwitching = false
         var msg = String((modelSetErr.text || "")).trim()
@@ -446,12 +463,14 @@ BarWidget {
     // the poll as phase= and the panel renders it while this call is still
     // outstanding; the reply text ("ok: ..." / "failed: ...") is the result.
     stdout: StdioCollector { id: modeOut; waitForEnd: true }
+    stderr: StdioCollector { id: modeErr; waitForEnd: true }
     onExited: function(code) {
       var out = String((modeOut.text || "")).trim()
+      var err = String((modeErr.text || "")).trim()
       root.modeTarget = ""
       if (out.indexOf("ok:") !== 0) {
         root.statusNote = out !== "" ? out.replace(/^failed:\s*/, "")
-          : "mode switch failed (exit " + code + ")"
+          : (err !== "" ? err : "mode switch failed (exit " + code + ")")
       }
       Qt.callLater(root.refresh)
     }

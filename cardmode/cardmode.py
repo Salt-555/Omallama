@@ -48,14 +48,17 @@ card isn't free, and llama-server.service is Restart=no by design.
 
 Every transition step fails closed (2026-10-16 incident, five linked holes):
 a /metrics scrape failure is UNKNOWN = busy until the drain cap; two
-consecutive idle reads are required before the stop; wait_gpu_free timing
-out ABORTS the switch instead of "launching anyway"; ready_for() matches
+consecutive idle reads are required before the stop; the handoff guard
+(wait_gpu_free) waits with NO deadline and NO "launching anyway" -- a probe
+that fails or times out counts as UNKNOWN (keep waiting), never as "card
+free"; ready_for() matches
 runtime IDENTITY (sglang:* vs llamacpp:* metric families), not liveness --
 an orphaned container answering :6969 satisfies liveness checks perfectly;
 and before any start the unit's leftovers are reaped (docker rm -f) and the
 port must be free or the switch aborts.
 """
 import json
+import os
 import socket
 import subprocess
 import threading
@@ -78,11 +81,14 @@ MODELCTL = Path.home() / ".config/omarchy/plugins/salt.llama-server/modelctl.sh"
 PROBE = CFG_DIR / "probe.sh"
 SGLANG_CONTAINER = "sglang-llm"  # serve-sglang.sh's --name; ours to reap
 BASALT_CONTAINER = "basalt-llm"  # serve-basalt.sh's --name; same contract
-# serve-basalt.sh's default root (BASALT_ROOT env can move it). Its generated
+# Same spelling/default as serve-basalt.sh:
+#     BASALT_ROOT="${BASALT_ROOT:-$HOME/egpu-nvidia-setup/basalt}"
+# so an env override moves BOTH the boot and this identity check. Its generated
 # appdata/basalt_config.json names the pack the RUNNING container loaded, which
 # is the only per-shape identity a basalt boot exposes -- the alias is ALLMIND
 # for every pack and the container name is the same for every pack.
-BASALT_ROOT = Path.home() / "egpu-nvidia-setup/basalt"
+BASALT_ROOT = Path(os.environ.get("BASALT_ROOT")
+                   or (Path.home() / "egpu-nvidia-setup/basalt"))
 
 DEFAULTS = {
     "gen_idle_minutes": 30,
@@ -93,6 +99,7 @@ DEFAULTS = {
     "gen_min_free_mib": 40000,
     "comfy_url": "http://127.0.0.1:8189",
     "llm_url": "http://127.0.0.1:6969",
+    "queue_url": "http://127.0.0.1:6962",
     # Chatterbox TTS on the card (:8880). Coexists with sglang only once it is
     # up, but must be clear while sglang does its ~0.98-card startup malloc;
     # cardmode bounces it around that malloc and does nothing else with it.
@@ -166,13 +173,33 @@ class Engine:
             "phase": "",
         }
         self.last_revert_try = 0.0
+        self._drain_held = False
         self._load_persisted()
+        self.queue_drain(load_cfg(), False)
+
+    def queue_drain(self, cfg: dict, on: bool, ttl: int = 60) -> None:
+        """Best-effort hold/release on llm-queue.py so new turns pause during
+        drain+switch and resume on the new model instead of starving drain."""
+        qurl = (cfg.get("queue_url") or "http://127.0.0.1:6962").rstrip("/")
+        changed = (on != self._drain_held)
+        self._drain_held = on
+        try:
+            url = f"{qurl}/__drain?on={'1' if on else '0'}"
+            if on:
+                url += f"&ttl={int(ttl)}"
+            http(url, method="POST", timeout=3)
+            if changed:
+                log(f"queue drain gate -> {'CLOSED' if on else 'OPEN'}")
+        except Exception as e:  # noqa: BLE001 - gateway down must not break switching
+            if changed:
+                log(f"queue drain gate ({'on' if on else 'off'}) unreachable: {e}")
 
     # ---------------- bookkeeping ----------------
     def _load_persisted(self) -> None:
         try:
             self.st.update(json.loads(STATE_FILE.read_text()))
             self.st["switching"] = False  # a restart mid-switch is not switching
+            self.st["phase"] = ""         # clear any fossil wait phase from before restart
         except FileNotFoundError:
             pass
         except Exception as e:  # noqa: BLE001
@@ -180,16 +207,20 @@ class Engine:
         self.save()
 
     def save(self) -> None:
+        """Atomic replace (MB9): three writer threads (gate, idle timer, HTTP
+        handlers) used to be able to tear the state file with an in-place
+        write_text; a reader must only ever see a complete old state or a
+        complete new one. The tmp name carries pid AND thread ident because
+        the threads share one pid -- one shared tmp name would let two saves
+        truncate/flush the same file and os.replace a mixed-length tear."""
         try:
-            STATE_FILE.write_text(json.dumps(self.st, indent=2) + "\n")
+            tmp = STATE_FILE.with_name(
+                f"{STATE_FILE.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+            )
+            tmp.write_text(json.dumps(dict(self.st), indent=2) + "\n")
+            os.replace(tmp, STATE_FILE)
         except Exception as e:  # noqa: BLE001
             log(f"state write failed: {e}")
-
-    def touched(self) -> None:
-        """Adopt state changes made outside this process (manual widget switch)
-        without touching the boot-preserved activity anchor."""
-        self.st["note"] = "state re-derived"
-        self.save()
 
     def set_phase(self, text: str) -> None:
         """Publish what we are waiting on. A wait is a STATE: nothing here has
@@ -256,9 +287,38 @@ class Engine:
             # wrong shape on the port -- is NOT ready.
             rc, out = sh("bash", str(PROBE), "ready", backend, url,
                          "" if slots is None else str(int(slots)), timeout=10)
-            return rc == 0 and out.strip() == "yes"
+            if not (rc == 0 and out.strip() == "yes"):
+                return False
         except Exception:  # noqa: BLE001 - fail closed
             return False
+        if backend != "basalt" or not want.get("model"):
+            return True
+        # MB7: with both modes' presets declaring the same parallel (4 and 4
+        # today), ALLMIND + loaded + batch_slots==4 is DEGENERATE -- it cannot
+        # tell Flash-Next from Inkling. serve-basalt.sh writes
+        # appdata/basalt_config.json from model.json BEFORE it execs docker
+        # run, so that file names the pack the resident container actually
+        # loaded -- the same lever llm_runtime_evidence uses. Unreadable or
+        # missing file, no model key in it, or a different pack: NOT ready.
+        try:
+            booted = json.loads((BASALT_ROOT / "appdata/basalt_config.json").read_text())
+        except Exception:  # noqa: BLE001 - launch config unreadable: no identity
+            log(f"ready_for: basalt_config.json unreadable; cannot prove "
+                f"{Path(str(want['model'])).name} is resident -> not ready")
+            return False
+        resident = set()
+        if isinstance(booted.get("model"), str) and booted["model"]:
+            resident.add(Path(booted["model"]).name)
+        for entry in booted.get("models") or []:  # serve-basalt's real shape
+            if isinstance(entry, dict) and entry.get("model"):
+                resident.add(Path(str(entry["model"])).name)
+        want_name = Path(str(want["model"])).name
+        if want_name not in resident:
+            log(f"ready_for: basalt pack mismatch: resident="
+                f"{'{'+','.join(sorted(resident))+'}' if resident else 'unknown'} "
+                f"want={want_name} -> not ready")
+            return False
+        return True
 
     def llm_busy(self, mj: dict, cfg: dict) -> "int | None":
         """In-flight + queued count on whatever serves :6969 right now, or
@@ -425,8 +485,11 @@ class Engine:
         """(free MiB, probe_trustworthy). A TIMED-OUT probe is unknown, not
         'the card is gone': the handoff guard must keep waiting on unknown, or
         a slow nvidia-smi reads as free and the next model loads into the
-        outgoing one's memory. Only a probe that actually runs and reports no
-        card is allowed to mean 'nothing to wait for'."""
+        outgoing one's memory. Only a probe that actually runs and AFFIRMS
+        there is no card is allowed to mean 'nothing to wait for'. MB2:
+        UNKNOWN must never read as FREE -- that guard exists so sglang's 0.98
+        startup malloc never launches onto a card of unknown state (a hard
+        nvidia-smi failure used to parse as 'no card here' and pass)."""
         rc, out = sh(
             "nvidia-smi",
             "--query-gpu=memory.free",
@@ -438,15 +501,25 @@ class Engine:
         try:
             vals = [int(l.strip()) for l in out.splitlines() if l.strip()]
         except ValueError:
-            return None, False
-        return (max(vals) if rc == 0 and vals else None), bool(rc == 0 and vals)
+            vals = []
+        if rc == 0 and vals:
+            return max(vals), True
+        if "no devices" in out.lower():
+            return None, False  # the probe ran and says there is no card
+        if rc == 0 and not out.strip():
+            return None, False  # same affirmation: rc 0 with nothing to say
+        log(f"gpu_free_mib: unparseable probe (rc={rc}): {out[:120]!r} "
+            f"-> UNKNOWN (keep waiting), never 'free'")
+        return None, True
 
-    def wait_gpu_free(self, need_mib: int) -> None:
+    def wait_gpu_free(self, need_mib: int, cfg: dict | None = None) -> None:
         """Wait for the card. No deadline, no abort: the outgoing server's
         release lag is measured in seconds, and a transition that waits is
         better than one that dies after an arbitrary 90 s and leaves the box
         half-switched."""
         while True:
+            if self._drain_held and cfg is not None:
+                self.queue_drain(cfg, True, ttl=60)
             free, known = self.gpu_free_mib()
             if not known:  # probe ran and found no card: nothing to wait for
                 return
@@ -491,115 +564,141 @@ class Engine:
             # is a state, not a deadline. The old 600 s cap turned a busy server
             # into a 503 the client had to retry; the reconciler now publishes
             # what it is waiting on and keeps watching until the work drains.
-            zeros = 0
-            while True:
-                busy = self.llm_busy(mj, cfg)
-                if busy == 0:
-                    zeros += 1
-                    if zeros >= 2:
-                        break
+            # Close the llm-queue drain gate BEFORE draining so new client turns
+            # pause at the proxy and resume on the new model instead of starving
+            # the drain loop. Reopened in finally on every exit path.
+            self.queue_drain(cfg, True, ttl=60)
+            tts_on = False
+            tts_restored = False
+            try:
+                zeros = 0
+                while True:
+                    self.queue_drain(cfg, True, ttl=60)
+                    busy = self.llm_busy(mj, cfg)
+                    if busy == 0:
+                        zeros += 1
+                        if zeros >= 2:
+                            break
+                    else:
+                        zeros = 0
+                        if busy is None and not self.port_held(cfg):
+                            # No listener on :6969: no work to drain. A live
+                            # container here is a boot in progress -- cancel it
+                            # (comfy demand preempts an llm load, 2026-10-17)
+                            # rather than waiting on a boot that will be killed
+                            # afterward anyway.
+                            log(f"preempting {cur} -> {target}: no listener on :6969 ({reason})")
+                            break
+                        self.set_phase(
+                            f"waiting: drain ({'unknown in flight' if busy is None else str(busy) + ' in flight'})"
+                            f" before {cur} -> {target} ({reason})"
+                        )
+                    time.sleep(2)
+
+                preset = modes[target]["preset"]
+                # Hoisted ABOVE the switching flag on purpose (MB6): modes.json is
+                # operator-editable, and a bad-typed min-free value must fail this
+                # ensure() call cleanly -- it must never be able to strand
+                # switching=True (only a restart used to clear that) while
+                # skipping the TTS restore below.
+                need = int(cfg["sglang_min_free_mib" if target == "llm" else "gen_min_free_mib"])
+                self.st["switching"] = True
+                self.st["note"] = f"switching {cur} -> {target} ({reason})"
+                self.save()
+                log(self.st["note"])
+
+                # Release order: stop the server BEFORE measuring free VRAM -- the
+                # outgoing model's own allocation would otherwise pin the guard
+                # under its threshold forever (27B holds ~26 GB while we wait).
+                # Chatterbox (~4 GB) coexists with sglang only AFTER sglang is up
+                # (it fits the ~7 GB sglang leaves free); sglang reserves ~0.98 of
+                # the card at STARTUP, so a resident Chatterbox would make that
+                # cudaMalloc fail. Bounce it before the guard, restore on every
+                # exit only if the user had it on. gen fits it directly -> untouched.
+                tts_on = self.tts_active(cfg)
+                if target == "llm":
+                    if tts_on:
+                        self.tts_set(cfg, False)
+                    self.comfy_free(cfg)
                 else:
-                    zeros = 0
-                    if busy is None and not self.port_held(cfg):
-                        # No listener on :6969: no work to drain. A live
-                        # container here is a boot in progress -- cancel it
-                        # (comfy demand preempts an llm load, 2026-10-17)
-                        # rather than waiting on a boot that will be killed
-                        # afterward anyway.
-                        log(f"preempting {cur} -> {target}: no listener on :6969 ({reason})")
-                        break
-                    self.set_phase(
-                        f"waiting: drain ({'unknown in flight' if busy is None else str(busy) + ' in flight'})"
-                        f" before {cur} -> {target} ({reason})"
-                    )
-                time.sleep(5)
+                    tts_on = False
+                # Must exceed the unit's TimeoutStopSec (300): returning early
+                # would have cardmode act on a stop still in flight -- two owners.
+                # sh() never raises, so a wedged stop lands as rc 124 and the card
+                # handoff below simply waits for the release instead of aborting.
+                self.set_phase(f"stopping {cur} for {target} ({reason})")
+                self.queue_drain(cfg, True, ttl=180)
+                rc, out = sh("systemctl", "--user", "stop", "llama-server.service", timeout=360)
+                if rc != 0:
+                    log(f"stop returned rc {rc}: {out[:160]} (continuing; the card guard is the sync)")
+                self.wait_gpu_free(need, cfg)
 
-            preset = modes[target]["preset"]
-            self.st["switching"] = True
-            self.st["note"] = f"switching {cur} -> {target} ({reason})"
-            self.save()
-            log(self.st["note"])
+                rc, out = sh("bash", str(MODELCTL), "set", preset)
+                if rc != 0:
+                    self.st.update(switching=False, phase="", note=f"modelctl set failed: {out}")
+                    self.save()
+                    if tts_on:
+                        self.tts_set(cfg, True)
+                        tts_restored = True
+                    return False, f"modelctl set failed: {out}"
 
-            # Release order: stop the server BEFORE measuring free VRAM -- the
-            # outgoing model's own allocation would otherwise pin the guard
-            # under its threshold forever (27B holds ~26 GB while we wait).
-            # Chatterbox (~4 GB) coexists with sglang only AFTER sglang is up
-            # (it fits the ~7 GB sglang leaves free); sglang reserves ~0.98 of
-            # the card at STARTUP, so a resident Chatterbox would make that
-            # cudaMalloc fail. Bounce it before the guard, restore on every
-            # exit only if the user had it on. gen fits it directly -> untouched.
-            tts_on = self.tts_active(cfg)
-            if target == "llm":
-                if tts_on:
-                    self.tts_set(cfg, False)
-                self.comfy_free(cfg)
-            else:
-                tts_on = False
-            # Must exceed the unit's TimeoutStopSec (300): returning early
-            # would have cardmode act on a stop still in flight -- two owners.
-            # sh() never raises, so a wedged stop lands as rc 124 and the card
-            # handoff below simply waits for the release instead of aborting.
-            self.set_phase(f"stopping {cur} for {target} ({reason})")
-            rc, out = sh("systemctl", "--user", "stop", "llama-server.service", timeout=360)
-            if rc != 0:
-                log(f"stop returned rc {rc}: {out[:160]} (continuing; the card guard is the sync)")
-            need = int(cfg["sglang_min_free_mib" if target == "llm" else "gen_min_free_mib"])
-            self.wait_gpu_free(need)
-
-            rc, out = sh("bash", str(MODELCTL), "set", preset)
-            if rc != 0:
-                self.st.update(switching=False, phase="", note=f"modelctl set failed: {out}")
-                self.save()
-                if tts_on:
-                    self.tts_set(cfg, True)
-                return False, f"modelctl set failed: {out}"
-
-            # Identity gate before the start: with the unit down, a surviving
-            # sglang container is OUR orphan (the 2026-10-16 zombie held ~94 GiB
-            # and :6969 while answering every liveness check) -- reap it. An
-            # unknown squatter is not ours: a conflict, not a wait, so fail.
-            if sh("docker", "rm", "-f", SGLANG_CONTAINER)[0] == 0:
-                log(f"reaped leftover container {SGLANG_CONTAINER}")
-            if sh("docker", "rm", "-f", BASALT_CONTAINER)[0] == 0:
-                log(f"reaped leftover container {BASALT_CONTAINER}")
-            if self.port_held(cfg):
-                self.st.update(
-                    switching=False,
-                    phase="",
-                    note=f"switch to {target} aborted: something still holds :6969",
-                )
-                self.save()
-                if tts_on:
-                    self.tts_set(cfg, True)
-                return False, self.st["note"]
-
-            rc, out = sh("systemctl", "--user", "start", "llama-server.service", timeout=120)
-
-            # Loading is a state too: a 67.8 GiB pack takes as long as it takes.
-            t0 = time.time()
-            self.set_phase(f"loading {target} ({reason})")
-            while True:
-                if self.ready_for(cfg, target):
-                    now = time.time()
+                # Identity gate before the start: with the unit down, a surviving
+                # sglang container is OUR orphan (the 2026-10-16 zombie held ~94 GiB
+                # and :6969 while answering every liveness check) -- reap it. An
+                # unknown squatter is not ours: a conflict, not a wait, so fail.
+                if sh("docker", "rm", "-f", SGLANG_CONTAINER)[0] == 0:
+                    log(f"reaped leftover container {SGLANG_CONTAINER}")
+                if sh("docker", "rm", "-f", BASALT_CONTAINER)[0] == 0:
+                    log(f"reaped leftover container {BASALT_CONTAINER}")
+                if self.port_held(cfg):
                     self.st.update(
                         switching=False,
                         phase="",
-                        last_switch_ts=now,
-                        note=f"in {target} (was {cur}, {reason})",
+                        note=f"switch to {target} aborted: something still holds :6969",
                     )
-                    if target == "gen":
-                        # idle clock starts on entry: 30 min of unused comfy
-                        # reverts even if nobody ever prompted it
-                        self.st["last_gen_activity"] = now
                     self.save()
-                    # Restore TTS last: the new runtime is confirmed serving, so
-                    # its startup malloc has landed and Chatterbox's ~4 GB fits
-                    # the residual headroom.
                     if tts_on:
                         self.tts_set(cfg, True)
-                    log(f"switched {cur} -> {target} in {now - t0:.0f}s ({reason})")
-                    return True, self.st["note"]
-                time.sleep(3)
+                        tts_restored = True
+                    return False, self.st["note"]
+
+                self.queue_drain(cfg, True, ttl=120)
+                rc, out = sh("systemctl", "--user", "start", "llama-server.service", timeout=120)
+
+                # Loading is a state too: a 67.8 GiB pack takes as long as it takes.
+                t0 = time.time()
+                self.set_phase(f"loading {target} ({reason})")
+                while True:
+                    self.queue_drain(cfg, True, ttl=60)
+                    if self.ready_for(cfg, target):
+                        now = time.time()
+                        self.st.update(
+                            switching=False,
+                            phase="",
+                            last_switch_ts=now,
+                            note=f"in {target} (was {cur}, {reason})",
+                        )
+                        if target == "gen":
+                            # idle clock starts on entry: 30 min of unused comfy
+                            # reverts even if nobody ever prompted it
+                            self.st["last_gen_activity"] = now
+                        self.save()
+                        # Restore TTS last: the new runtime is confirmed serving, so
+                        # its startup malloc has landed and Chatterbox's ~4 GB fits
+                        # the residual headroom.
+                        if tts_on:
+                            self.tts_set(cfg, True)
+                            tts_restored = True
+                        log(f"switched {cur} -> {target} in {now - t0:.0f}s ({reason})")
+                        return True, self.st["note"]
+                    time.sleep(3)
+            finally:
+                if self.st.get("switching") or self.st.get("phase"):
+                    self.st.update(switching=False, phase="")
+                    self.save()
+                if tts_on and not tts_restored:
+                    self.tts_set(cfg, True)
+                self.queue_drain(cfg, False)
 
     # ---------------- surfaces ----------------
     def handle_gate(self, method: str = "GET") -> tuple[int, str]:
@@ -607,17 +706,36 @@ class Engine:
         The auth subrequest inherits the original method; GET /prompt is just
         queue info, only POSTs are demand. Fail closed on any anomaly.
         Smart mode off = instant pass-through (pre-cardmode semantics: the
-        comfy headroom guard is the only remaining protection)."""
+        comfy headroom guard is the only remaining protection).
+
+        MB3: the gen fast path re-derives the mode and checks the switching
+        flag UNDER the transition lock. A lockless cur=='gen' read used to
+        ADMIT every POST during a gen -> llm revert (ensure holds the RLock
+        start to finish and model.json still says gen until late in it),
+        loading diffusion weights onto a card being handed to llm -- a wedged
+        handoff or a failed startup malloc. Now anything but a confident
+        'gen, not switching' falls through to ensure('gen'), so a prompt
+        arriving mid-revert HOLDS behind the transition (nginx
+        proxy_read_timeout 86400s >> any wait) exactly like the llm -> gen
+        direction already does. Accepted consequence, same as today's
+        llm-mode gate: after the revert completes the held prompt re-triggers
+        the switch to gen, and min_dwell_seconds throttles the thrash.
+        method==GET and enabled==off stay lockless fast paths on purpose:
+        GET is queue info, smart-off is pass-through by contract."""
         if method == "GET":
             return 200, "open:get"
         if not self.st.get("enabled", True):
             return 200, "open:auto-off"
-        cfg = load_cfg()
-        cur, _ = self.current_mode(cfg)
-        if cur == "gen":
-            self.st["last_gen_activity"] = time.time()
-            self.save()
-            return 200, "mode=gen"
+        with self.lock:
+            cfg = load_cfg()
+            cur, _ = self.current_mode(cfg)
+            if cur == "gen" and not self.st.get("switching"):
+                self.st["last_gen_activity"] = time.time()
+                self.save()
+                return 200, "mode=gen"
+        # Not confidently in gen (or a transition owns the card): ensure()
+        # re-checks everything under the same RLock and only returns once the
+        # card is actually resident in gen.
         ok, why = self.ensure("gen", "comfy-prompt")
         if ok:
             self.st["last_gen_activity"] = time.time()
@@ -667,20 +785,28 @@ class Engine:
                 # backend the container name and the ALLMIND id are shared by
                 # both modes, and trusting them adopted the gen pack 4/4 from
                 # 2026-11-14, leaving the card on the image pack for days.
-                if self.unit_active() and self.llm_runtime_evidence(cfg):
-                    preset = (cfg.get("modes") or {}).get("llm", {}).get("preset")
-                    if preset:
-                        sh("bash", str(MODELCTL), "set", preset, timeout=60)
-                    self.st.update(
-                        switching=False,
-                        last_switch_ts=time.time(),
-                        note="adopted manual llm boot (gen-idle revert skipped)",
-                    )
-                    self.save()
-                    log(self.st["note"])
+                if not self.lock.acquire(blocking=False):
                     return
-                ok, why = self.ensure("llm", "gen-idle")
-                log(f"idle revert: {'ok' if ok else 'FAILED'}: {why}")
+                try:
+                    cur, _ = self.current_mode(cfg)
+                    if cur != "gen" or not self.st.get("enabled", True):
+                        return
+                    if self.unit_active() and self.llm_runtime_evidence(cfg):
+                        preset = (cfg.get("modes") or {}).get("llm", {}).get("preset")
+                        if preset:
+                            sh("bash", str(MODELCTL), "set", preset, timeout=60)
+                        self.st.update(
+                            switching=False,
+                            last_switch_ts=time.time(),
+                            note="adopted manual llm boot (gen-idle revert skipped)",
+                        )
+                        self.save()
+                        log(self.st["note"])
+                        return
+                    ok, why = self.ensure("llm", "gen-idle")
+                    log(f"idle revert: {'ok' if ok else 'FAILED'}: {why}")
+                finally:
+                    self.lock.release()
 
 
 class Handler(BaseHTTPRequestHandler):

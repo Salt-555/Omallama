@@ -9,10 +9,11 @@
 # Run by the llama-server.service user unit. The widget calls
 # `systemctl --user restart llama-server.service` after a model switch.
 #
-# Backend dispatch order matters: the SGLang and Gufo backends take an
-# identifier or an artifact path that need not exist as a file on this host
-# (SGLang's is a HuggingFace repo id), so they are resolved from `.backend`
-# BEFORE the file-exists fallback below.
+# Backend dispatch order matters: SGLang (target is a HuggingFace repo id,
+# so it need not exist as a file on this host) and Basalt (its .basalt pack
+# path is checked by serve-basalt.sh itself) are resolved from `.backend`
+# BEFORE the file-exists gate below; gufo needs a real local file and is
+# dispatched after that gate.
 set -euo pipefail
 
 # Diagnostics: RADV writes a full GPU hang report (shader state, queue dumps)
@@ -84,7 +85,9 @@ fi
 # Flash-Next (qwen4exp arch) needs a qwen4exp-capable build. Two variants:
 #   - ROCmFP4 quants -> LaurentZuijdwijk fork (vulkan/qwen4exp-rocmfpx)
 #   - mainline quants (Q3_K_XL etc.) -> mainline + PR27742 build
-if [[ "${TARGET,,}" == *"rocmfp4"* ]]; then
+# Arch-gated like the gsq-rco rule below: a future non-Flash-Next ROCmFP4
+# file falls through to the strix build instead of the qwen4exp fork.
+if [[ "${TARGET,,}" == *"rocmfp4"* && "${TARGET,,}" == *"flash-next"* ]]; then
   exec "${LLAMA_ROCMFPX_SERVE:-$HOME/CodingProjects/llamacpp-rocmfpx/serve.sh}"
 fi
 # GSQ-RCO quants of Flash-Next (qwen4exp arch) need the qwen-next build; the

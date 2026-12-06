@@ -47,11 +47,19 @@
 # process is meaningless arithmetic. A poll with no state seeds from the live
 # counters instead of reading a missing baseline as 0 (which would mistake a
 # whole session's counters for one enormous generation).
-#   .pollstate   last poll: "<pred> <psec> <ndec> <busy> <phase> <epoch>"
-#   .runanchor   baseline of the current measurement window: "<pred> <psec>"
-#                re-anchored whenever a run is committed or the server is idle,
-#                so each tok/s belongs to one run instead of accumulating drift
-#   .last_tps    tok/s of the last completed run
+#   .pollstate    last poll: "<pred> <psec> <ndec> <busy> <phase> <epoch>"
+#   .runanchor    baseline of the current measurement window:
+#                 "<pred> <psec> <prom> <promsec>"; re-anchored whenever a
+#                 run is committed or the server is idle, so each tok/s
+#                 belongs to one run instead of accumulating drift
+#   .turnanchor   counters at the last idle: "<pred> <psec> <prom> <promsec>"
+#                 -- the baseline for per-turn tok/W
+#   .energy       running power integral:
+#                 "<joules> <busy_secs> <last_ts> <last_busy> <last_pwr>"
+#   .last_tps     tok/s of the last completed run
+#   .last_tps_enc prefill tok/s of the last completed run
+#   .tps_history  ring of committed runs, "<epoch> <tps> <tokens>" per line,
+#                 culled to HIST_MAX lines; the panel's sparkline reads it
 # Polls serialize on .monitor.lock: two bar surfaces (one per monitor) host the
 # widget and poll independently; unguarded read-modify-write lets one poller
 # consume the other's baseline and reclassify against a stale snapshot.
@@ -76,7 +84,8 @@ TANCHOR="$CFG/.turnanchor" # counters at the last idle: "<pred> <psec> <prom> <p
 # differs per backend. The probe ITSELF lives in probe.sh: one implementation
 # of health/counts/ready/label shared with cardmode.py's gates.
 cfg_backend=$(jq -r '.backend // empty' "$CFG/model.json" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
-PROBE="$HOME/.config/llama-server/probe.sh"
+PROBE="$CFG/probe.sh"
+[[ -f "$PROBE" ]] || PROBE="$HOME/.config/llama-server/probe.sh"
 # shellcheck source=/dev/null
 [[ -f "$PROBE" ]] && source "$PROBE"
 
@@ -102,7 +111,9 @@ read_power() {
 }
 
 mkdir -p "$CFG" 2>/dev/null || true
-exec 9>"$CFG/.monitor.lock" && flock -w 5 9 || true
+# A contended poll SKIPS its tick (exit 0): a poller that could not take the
+# lock must not touch the state files under the holder's feet.
+exec 9>"$CFG/.monitor.lock" && flock -w 5 9 || exit 0
 
 # fcmp A B OP -> float comparison. $(( )) cannot parse these values: they are
 # floats and print in scientific notation once large (e.g. 1.61136e+06), which
@@ -128,16 +139,27 @@ unit_state=$(systemctl --user is-active llama-server.service 2>/dev/null || true
 unit_state=${unit_state%%$'\n'*}
 [[ -n "$unit_state" ]] || unit_state="unknown"
 
-# --- resident: is the sglang container actually alive on the card? ------------
+# --- resident: is the configured runtime's container actually alive? ---------
 # /health and unit state cannot see it: during a graceful drain sglang answers
 # /health 503 while still serving at full speed and holding ~94 GiB, and after
 # a stop-timeout SIGKILL of the docker CLI the container survives ORPHANED in
 # dockerd's cgroup, still bound to :6969 (2026-10-16). Only docker's own view
-# settles residency; empty means no such container exists.
+# settles residency; empty means no such container exists. All three
+# containerized backends have a container that can go orphan this way, so the
+# name is picked from the configured backend (matches the CONTAINER= line in
+# serve-sglang.sh / serve-basalt.sh / serve-gufo.sh); the llama.cpp backends
+# are systemd units, not containers, and get no docker probe.
 resident=""
-if [[ "$cfg_backend" == "sglang" ]]; then
-  resident=$(docker inspect -f '{{.State.Running}}' sglang-llm 2>/dev/null || true)
+case "$cfg_backend" in
+  sglang) _cn=sglang-llm ;;
+  basalt) _cn=basalt-llm ;;
+  gufo)   _cn=gufo-llm ;;
+  *)      _cn="" ;;
+esac
+if [[ -n "$_cn" ]]; then
+  resident=$(docker inspect -f '{{.State.Running}}' "$_cn" 2>/dev/null || true)
 fi
+unset _cn
 
 # Instantaneous GPU power for this poll (also the raw sample fed to the peak
 # tracker below).
@@ -145,8 +167,18 @@ pwr="$(read_power)"
 
 pred=0; psec=0; ndec=0; proc=0; defer=0; prom=0; promsec=0
 basalt_now=""
+# A poll where /health is ok but the /metrics scrape came back EMPTY is
+# poisoned: every counter below defaults to 0, and persisting those zeros
+# as baselines makes the next real poll measure the whole session as one
+# run (demonstrated: 820x-inflated tok_w, a garbage .tps_history point).
+# The split is display fail-open / state fail-closed (the same contract
+# probe.sh's counts uses): display keys still emit, but every
+# STATE/ANCHOR/TANCHOR/ENERGY write and the commit/.tps_history path is
+# skipped when METRICS_OK=0. No math changes -- just no poisoned writes.
+METRICS_OK=0
 if [[ "$st" == "ok" ]]; then
   metrics=$(curl -sf --max-time 2 "$BASE/metrics" 2>/dev/null)
+  [[ -n "${metrics:-}" ]] && METRICS_OK=1
   # The request split comes from probe.sh (the same numbers cardmode's drain
   # check reads); the token counters below stay here because they exist only
   # for the widget's rate math.
@@ -161,7 +193,6 @@ if [[ "$st" == "ok" ]]; then
     # A first-match 'print $NF; exit' read silently sees only one series --
     # the tok/s math then divides a near-empty counter. SUM all matching lines.
     pred=$(awk '/^sglang:generation_tokens_total\{/{s+=$NF} END{printf "%.1f", s+0}' <<<"$metrics")
-    prom=$(awk '/^sglang:prompt_tokens_total\{/{s+=$NF} END{printf "%.1f", s+0}' <<<"$metrics")
     # SGLang publishes no decode-seconds counter (forward_execution_seconds_total
     # is absent from the exposition), so the rate pair is total request latency.
     # pred/psec is therefore tokens per second of REQUEST time, prefill
@@ -197,13 +228,21 @@ if [[ "$st" == "ok" ]]; then
     # radix-cache hits did on 2026-10-15 (5.1M device_hit vs ~350k computed),
     # so prom is prompt MINUS reused. Prompt_ms is the engine's own prompt
     # time, which is why warm resumes add almost nothing to it.
-    read -r _bw _bdms _bp _br _bpms _bttft _bstate _bnow _bslots < <(jq -r '
+    # One field per LINE plus mapfile, never `read` on a TSV line: `read`
+    # collapses empty fields, so a null live.tok_s or an empty requests[]
+    # slid every later value left (tps_now showed the lane count, phase
+    # landed on the word "generating"). jq prints '' for the // "" defaults
+    # and mapfile preserves each empty line as an empty element.
+    mapfile -t _brow < <(jq -r '
       [ (.totals.written // 0), (.totals.decode_ms // 0), (.totals.prompt // 0),
         (.totals.reused // 0), (.totals.prompt_ms // 0),
         ([.requests[]?] | sort_by(.time) | last | .ttft_s // ""),
         (.live.state // ""), (.live.tok_s // ""),
-        (.live.slots.total // "") ] | @tsv' \
+        (.live.slots.total // "") ] | .[]' \
       <<<"$metrics" 2>/dev/null || true)
+    _bw="${_brow[0]:-}"; _bdms="${_brow[1]:-}"; _bp="${_brow[2]:-}"
+    _br="${_brow[3]:-}"; _bpms="${_brow[4]:-}"; _bttft="${_brow[5]:-}"
+    _bstate="${_brow[6]:-}"; _bnow="${_brow[7]:-}"; _bslots="${_brow[8]:-}"
     pred="${_bw:-0}"
     psec=$(awk -v n="${_bdms:-0}" 'BEGIN{ printf "%.3f", n/1000 }')
     prom=$(awk -v a="${_bp:-0}" -v b="${_br:-0}" 'BEGIN{ printf "%.1f", (a>b ? a-b : 0) }')
@@ -313,13 +352,18 @@ if [[ "$GUFO" == 1 ]]; then
   if [[ -n "$tt" ]]; then printf '%s\n' "$tt" > "$LASTTTFT"; else rm -f "$LASTTTFT"; fi
   # The llama.cpp run-window state is meaningless here; keep it cleared so a
   # later switch back to a llama.cpp backend starts from a clean baseline.
-  rm -f "$STATE" "$ANCHOR" "$CFG/.genstate" "$CFG/.genanchor" 2>/dev/null || true
+  # (Skipped on a poisoned poll: STATE/ANCHOR deletion is a state write too.)
+  if [[ "$METRICS_OK" == 1 ]]; then
+    rm -f "$STATE" "$ANCHOR" 2>/dev/null || true
+  fi
 elif [[ "$st" != "ok" ]]; then
   # A stopped server has no valid baseline and no last run worth showing: drop
   # the state so a restart cannot compare across process boundaries or display
   # a dead session's speed. (.last_tps is still emitted, empty, so the widget
-  # clears its readout instead of keeping the stale number.)
-  rm -f "$STATE" "$ANCHOR" "$LASTTPS" "$LASTENC" "$LASTTTFT" "$TOKW" "$AVGW" "$CFG/.genstate" "$CFG/.genanchor"
+  # clears its readout instead of keeping the stale number. .turnanchor and
+  # .energy belong to the dead session too -- leaving them behind lets the
+  # first poll of the new process diff its counters against the old one's.)
+  rm -f "$STATE" "$ANCHOR" "$LASTTPS" "$LASTENC" "$LASTTTFT" "$TOKW" "$AVGW" "$TANCHOR" "$ENERGY"
 else
   if [[ ! -f "$STATE" ]]; then
     # First poll of a server session: the counters belong to the process that
@@ -328,8 +372,12 @@ else
     # encoding is the honest label until the n_decode rate is observable on
     # the next poll.
     if [[ "$busy" == 1 ]]; then activity="encoding"; fi
-    printf '%s %s %s %s %s %s\n' "$pred" "$psec" "$ndec" "$busy" "$activity" "$now" > "$STATE"
-    printf '%s %s %s %s\n' "$pred" "$psec" "$prom" "$promsec" > "$ANCHOR"
+    # Seeding baselines from a poisoned (all-zero) scrape would start the
+    # window on fake counters; skip and let the next good poll seed.
+    if [[ "$METRICS_OK" == 1 ]]; then
+      printf '%s %s %s %s %s %s\n' "$pred" "$psec" "$ndec" "$busy" "$activity" "$now" > "$STATE"
+      printf '%s %s %s %s\n' "$pred" "$psec" "$prom" "$promsec" > "$ANCHOR"
+    fi
   else
     read -r p_pred p_psec p_ndec p_busy p_phase p_ts <<< "$(cat "$STATE" 2>/dev/null || echo '0 0 0 0 idle 0')"
     read -r a_pred a_psec a_prom a_promsec <<< "$(cat "$ANCHOR" 2>/dev/null || echo "$pred $psec $prom $promsec")"
@@ -343,16 +391,24 @@ else
     drate=$(awk -v a="$ndec" -v b="$p_ndec" -v t="$dt" 'BEGIN{ printf "%.3f", (a-b)/t }')
 
     if [[ "$busy" == 1 ]]; then
-      if [[ "$cfg_backend" == "basalt" && -n "${basalt_state:-}" ]]; then
+      if [[ "$cfg_backend" == "basalt" ]]; then
         # Basalt names its own phase, and its token totals only advance at
         # request COMPLETION -- the rate heuristic below would read a
-        # five-minute generation as flat zeros and label it "encoding".
-        # Trust live.state: generating/thinking/answering are decode phases;
-        # reading/prompt/loading are prefill.
-        case "$basalt_state" in
-          generating|thinking|answering) activity="decoding" ;;
-          *)                             activity="encoding" ;;
-        esac
+        # five-minute generation as flat zeros and label it "encoding", so
+        # basalt NEVER consults it. Trust live.state: generating/thinking/
+        # answering are decode phases; reading/prompt/loading are prefill.
+        # When live.state is empty (field missing mid-load), carry the
+        # previous poll's phase; with no previous phase either, encoding is
+        # the honest default.
+        if [[ -n "${basalt_state:-}" ]]; then
+          case "$basalt_state" in
+            generating|thinking|answering) activity="decoding" ;;
+            *)                             activity="encoding" ;;
+          esac
+        else
+          activity="${p_phase:-}"
+          [[ -n "$activity" ]] || activity="encoding"
+        fi
       elif fcmp "$drate" 2.0 ">=" || \
          { [[ "$p_phase" == "decoding" ]] && fcmp "$drate" 1.0 ">="; }; then
         activity="decoding"
@@ -370,15 +426,19 @@ else
       commit=1
     fi
 
-    if [[ "$commit" == 1 ]]; then
+    # A poisoned (all-zero) scrape must not commit a phantom run into the
+    # last-run files or the history ring, nor re-anchor on zeros, nor
+    # overwrite .pollstate with zero counters -- the next good poll keeps
+    # the last real baselines.
+    if [[ "$commit" == 1 && "$METRICS_OK" == 1 ]]; then
       awk -v a="$pred" -v b="$a_pred" -v x="$psec" -v y="$a_psec" \
         'BEGIN{ dt=a-b; ds=x-y; if (dt>0 && ds>0.001) printf "%.1f\n", dt/ds }' > "$LASTTPS.tmp"
-      if [[ -s "$LASTTPS.tmp" ]]; then mv "$LASTTPS.tmp" "$LASTTPS"; else rm -f "$LASTTPS.tmp"; fi
-      # One history point per run boundary, for the panel's graph. The value is
-      # the same AGGREGATE tok/s the panel shows (all lanes), plus the tokens
-      # it covered; trimmed to a sparkline-sized ring so it never grows into a
-      # log file.
-      if [[ -s "$LASTTPS" ]]; then
+      if [[ -s "$LASTTPS.tmp" ]]; then
+        mv "$LASTTPS.tmp" "$LASTTPS"
+        # One history point per run boundary that actually produced tokens, for
+        # the panel's graph. The value is the same AGGREGATE tok/s the panel
+        # shows (all lanes), plus the tokens it covered; trimmed to a
+        # sparkline-sized ring so it never grows into a log file.
         _hist="$CFG/.tps_history"
         _dtok=$(awk -v a="$pred" -v b="$a_pred" 'BEGIN{ printf "%.0f", a-b }')
         printf '%s %s %s\n' "$(date +%s)" "$(cat "$LASTTPS")" "${_dtok:-0}" >> "$_hist"
@@ -386,6 +446,8 @@ else
         # HIST_MAX lines, so a burst of runs (or a year of use) cannot grow it.
         # tmp+mv keeps a reader from ever seeing a half-written file.
         tail -n "$HIST_MAX" "$_hist" > "$_hist.tmp" 2>/dev/null && mv "$_hist.tmp" "$_hist"
+      else
+        rm -f "$LASTTPS.tmp"
       fi
       # Encode (prefill) rate over the same window: prompt tokens / prompt
       # seconds, both completion-batched like the decode counters.
@@ -417,12 +479,14 @@ else
     fi
     # Re-anchor whenever a run was measured or the server is idle, so the next
     # window starts from known-idle counters instead of inheriting a finished
-    # run's tokens.
-    if [[ "$commit" == 1 || "$busy" == 0 ]]; then
+    # run's tokens. (Poisoned polls never anchor; see METRICS_OK above.)
+    if [[ ( "$commit" == 1 || "$busy" == 0 ) && "$METRICS_OK" == 1 ]]; then
       printf '%s %s %s %s\n' "$pred" "$psec" "$prom" "$promsec" > "$ANCHOR"
     fi
 
-    printf '%s %s %s %s %s %s\n' "$pred" "$psec" "$ndec" "$busy" "$activity" "$now" > "$STATE"
+    if [[ "$METRICS_OK" == 1 ]]; then
+      printf '%s %s %s %s %s %s\n' "$pred" "$psec" "$ndec" "$busy" "$activity" "$now" > "$STATE"
+    fi
   fi
 fi
 
@@ -452,16 +516,20 @@ if [[ "$st" == "ok" ]] && awk -v b="$e_ts" 'BEGIN{exit !(b>0)}' && [[ -n "${pwr:
   fi
 fi
 
-if [[ "$st" == "ok" ]]; then
+if [[ "$st" == "ok" && "$METRICS_OK" == 1 ]]; then
   # Anchor = counters at the last idle. Both backends advance
   # tokens_predicted_total at request completion, so one rule covers llama + gufo.
+  # (METRICS_OK: a poisoned poll's zeroed pred would drag the turn anchor and
+  # the energy integral down to fake values -- see the split at the fetch.)
   read -r t_pred t_psec t_prom t_promsec < <(cat "$TANCHOR" 2>/dev/null || echo "$pred $psec $prom $promsec")
   t_pred=${t_pred:-$pred}
   if fcmp "$pred" "$t_pred" ">"; then
     outtok=$(awk -v a="$pred" -v b="$t_pred" 'BEGIN{ printf "%.0f", a-b }')
     if fcmp "$outtok" 0 ">" && fcmp "$e_j" 0 ">"; then
-      awk -v n="$outtok" -v e="$e_j" 'BEGIN{ printf "%.4f\n", n/e }' > "$TOKW.tmp" && mv "$TOKW.tmp" "$TOKW"
-      awk -v e="$e_j" -v t="$e_t" 'BEGIN{ if (t>0) printf "%.1f\n", e/t }' > "$AVGW.tmp" && mv "$AVGW.tmp" "$AVGW"
+      awk -v n="$outtok" -v e="$e_j" 'BEGIN{ printf "%.4f\n", n/e }' > "$TOKW.tmp"
+      if [[ -s "$TOKW.tmp" ]]; then mv "$TOKW.tmp" "$TOKW"; else rm -f "$TOKW.tmp"; fi
+      awk -v e="$e_j" -v t="$e_t" 'BEGIN{ if (t>0) printf "%.1f\n", e/t }' > "$AVGW.tmp"
+      if [[ -s "$AVGW.tmp" ]]; then mv "$AVGW.tmp" "$AVGW"; else rm -f "$AVGW.tmp"; fi
     fi
     printf '%s %s %s %s\n' "$pred" "$psec" "$prom" "$promsec" > "$TANCHOR"
     e_j=0; e_t=0
@@ -473,7 +541,9 @@ if [[ "$st" == "ok" ]]; then
 else
   e_j=0; e_t=0
 fi
-printf '%s %s %s %s %s\n' "$e_j" "$e_t" "$nowf" "$busy" "${pwr:-}" > "$ENERGY"
+if [[ "$METRICS_OK" == 1 ]]; then
+  printf '%s %s %s %s %s\n' "$e_j" "$e_t" "$nowf" "$busy" "${pwr:-}" > "$ENERGY"
+fi
 
 last=$(cat "$LASTTPS" 2>/dev/null || true)
 
@@ -551,7 +621,8 @@ printf 'resident=%s\n' "$resident"
 printf 'service=%s\n' "$unit_state"
 # How it died, for the panel's failure line. Empty unless the unit is failed:
 # ExecMainStatus is the exit code, or the signal number when Result=signal.
-# Only meaningful together, so they travel as one value ("137/exit-code").
+# Only meaningful together, so they travel as one value (space-joined
+# "<ExecMainStatus> <Result>", e.g. "137 exit-code").
 unit_exit=""
 if [[ "$unit_state" == "failed" ]]; then
   _res=$(systemctl --user show -p Result --value llama-server.service 2>/dev/null || true)
@@ -580,13 +651,16 @@ if [[ -f "$CFG/modes.json" && -f "$CFG/model.json" ]]; then
 fi
 printf 'mode=%s\n' "$mode"
 # The reconciler's own note: what cardmode did last / is doing (transition,
-# block or abort reason). Cardmode's voice, verbatim.
-printf 'note=%s\n' "$(jq -r '.note // empty' "$CFG/.cardmode.json" 2>/dev/null || true)"
+# block or abort reason). Cardmode's voice, verbatim EXCEPT that newlines and
+# tabs are flattened: one multi-line value must never inject fake key=value
+# lines into the widget's line-oriented stream.
+printf 'note=%s\n' "$(jq -r '.note // empty' "$CFG/.cardmode.json" 2>/dev/null | tr '\n\t' '  ' || true)"
 # What cardmode is WAITING ON, as a state: "waiting: drain 2 in flight before
 # llm -> gen", "waiting: card handoff (71000/90000 needed)", "loading llm",
 # "waiting: dwell 43s ...". Empty = nothing pending. Waits have no deadline --
 # this key is how the panel shows one instead of it looking like a hang.
-printf 'phase=%s\n' "$(jq -r '.phase // empty' "$CFG/.cardmode.json" 2>/dev/null || true)"
+# (Same newline flattening as note= above.)
+printf 'phase=%s\n' "$(jq -r '.phase // empty' "$CFG/.cardmode.json" 2>/dev/null | tr '\n\t' '  ' || true)"
 # TTS: the tiny-voca user unit (CPU-only, :8880). Its own lifecycle, never a
 # cardmode mode; it holds no card, so cardmode never bounces it. The old
 # chatterbox.service shares the port; its Conflicts= makes the seat exclusive.
@@ -605,11 +679,13 @@ printf 'req_deferred=%s\n' "$defer"
 # Slots: used / total, the concurrency the engine was booted for. Total comes
 # from the runtime when it reports one (basalt /metrics live.slots.total, which
 # is what the engine actually built); otherwise from the config it booted with
-# (model.json parallel, or a sglang preset's n_parallel). Used is the same
-# count req_active carries, so the two can never disagree.
+# (model.json parallel / n_parallel, or a sglang preset's max_running_requests
+# -- that is how the sglang presets spell the knob, and serve-sglang.sh boots
+# from .max_running_requests // 2). Used is the same count req_active carries,
+# so the two can never disagree.
 slots_total="${basalt_slots_total:-}"
 if [[ -z "$slots_total" ]]; then
-  slots_total=$(jq -r '.parallel // .n_parallel // empty' "$CFG/model.json" 2>/dev/null || true)
+  slots_total=$(jq -r '.parallel // .n_parallel // .max_running_requests // empty' "$CFG/model.json" 2>/dev/null || true)
 fi
 printf 'slots_used=%s\n' "$proc"
 printf 'slots_total=%s\n' "$slots_total"

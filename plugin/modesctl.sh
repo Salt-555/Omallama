@@ -17,6 +17,7 @@ set -euo pipefail
 
 CFG_DIR="${LLAMA_CFG_DIR:-$HOME/.config/llama-server}"
 MODES="$CFG_DIR/modes.json"
+PRESETS="$CFG_DIR/presets.json"
 
 ensure_config() {
   mkdir -p "$CFG_DIR"
@@ -45,6 +46,31 @@ case "${1:-}" in
     tmp="$MODES.tmp.$$"
     # Deep merge: existing first, incoming overrides (modes.{llm,gen} nest through).
     jq -s '.[0] * .[1]' "$MODES" <(echo "$blob") > "$tmp"
+    # A modes.<x>.preset that names no preset in presets.json would silently
+    # degrade the mode to manual: preset_for_mode then falls back to the WRONG
+    # runtime family and modelctl set exits 1. Validate only the preset names
+    # THIS save introduces or changes — a reference that already dangled in
+    # modes.json (preset deleted later) must not wedge unrelated knob saves;
+    # it gets fixed by hand or by re-adding the preset. Unreadable/missing
+    # presets.json means "cannot verify": warn, don't block.
+    if ! jq -e . "$PRESETS" >/dev/null 2>&1; then
+      if [[ -f "$PRESETS" ]]; then
+        echo "modesctl: WARNING presets.json unreadable — preset names not validated" >&2
+      else
+        echo "modesctl: WARNING no presets.json — preset names not validated" >&2
+      fi
+    else
+      old_refs=$(jq -r '(.modes // {}) | to_entries[] | .value | objects | .preset // empty' "$MODES" 2>/dev/null | sort -u || true)
+      while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        grep -Fxq -- "$p" <<<"$old_refs" && continue
+        if ! jq -e --arg n "$p" '[ .[] | .name? // empty ] | any(. == $n)' "$PRESETS" >/dev/null 2>&1; then
+          rm -f "$tmp"
+          echo "no such preset: $p" >&2
+          exit 1
+        fi
+      done < <(jq -r '(.modes // {}) | to_entries[] | .value | objects | .preset // empty' "$tmp" | sort -u)
+    fi
     atomic_write "$tmp"
     echo "saved"
     ;;

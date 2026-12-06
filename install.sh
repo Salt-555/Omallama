@@ -60,11 +60,25 @@ install_keep "$SRC/cardmode/nginx.conf" "$HOME/.config/cardmode/nginx.conf"
 install_keep "$SRC/cardmode/llm-door-6969.conf" "$HOME/.config/cardmode/llm-door-6969.conf"
 install_keep "$SRC/cardmode/cardmode.service" "$HOME/.config/systemd/user/cardmode.service"
 install_keep "$SRC/cardmode/cardmode-proxy.service" "$HOME/.config/systemd/user/cardmode-proxy.service"
-install_keep "$SRC/config/llm-queue.service" "$HOME/.config/systemd/user/llm-queue.service"
+# Remember whether the gateway unit is new here: only a fresh install gets
+# auto-enabled, so re-running can never resurrect a unit the operator disabled.
+LLM_QUEUE_UNIT="$HOME/.config/systemd/user/llm-queue.service"
+LLM_QUEUE_FRESH=0
+[[ -e "$LLM_QUEUE_UNIT" ]] || LLM_QUEUE_FRESH=1
+install_keep "$SRC/config/llm-queue.service" "$LLM_QUEUE_UNIT"
 
 echo "==> systemd user unit"
 install_keep "$SRC/config/llama-server.service" "$HOME/.config/systemd/user/llama-server.service"
 systemctl --user daemon-reload
+
+# The door's primary upstream is this gateway: with llm-queue absent nginx
+# marks 6962 down and the backup server answers everything UNQUEUED — lane
+# caps silently do nothing. A unit this run just installed is enabled+started
+# (after daemon-reload, so systemd can see it); an already-present unit is
+# left exactly as the operator has it.
+if [[ "$LLM_QUEUE_FRESH" == 1 ]] && ! systemctl --user is-enabled llm-queue.service >/dev/null 2>&1; then
+  systemctl --user enable --now llm-queue.service
+fi
 
 echo "==> validating plugin"
 omarchy plugin validate "$PLUGIN_DST"

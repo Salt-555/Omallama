@@ -20,7 +20,9 @@
 set -euo pipefail
 
 MODEL_CONF="$HOME/.config/llama-server/model.json"
-MODELS_ROOT="$HOME/.lmstudio/models"
+# The discovery root (see the mount below): honor the documented
+# LLAMA_MODELS_DIR override so the /models path and the mount stay one root.
+MODELS_ROOT="${LLAMA_MODELS_DIR:-$HOME/.lmstudio/models}"
 IMAGE="ghcr.io/gufo-org/toolboxes/gufo-runtime:latest"
 CONTAINER="gufo-llm"
 PORT=6969
@@ -41,11 +43,21 @@ if [[ -z "$TARGET" || ! -f "$TARGET" ]]; then
   echo "target model not found: '${TARGET:-<none in model.json>}'" >&2
   exit 1
 fi
+# The /models mount IS MODELS_ROOT (docker run below): a target outside it
+# would survive the strip unchanged and the container would get
+# '/models//abs/path'. Refuse instead (same guard serve-basalt keeps).
+case "$TARGET" in
+  "$MODELS_ROOT"/*) rel="${TARGET#"$MODELS_ROOT"/}" ;;
+  *)
+    echo "serve-gufo: model outside the /models mount: $TARGET" >&2
+    echo "            move it under $MODELS_ROOT or set LLAMA_MODELS_DIR" >&2
+    exit 1
+    ;;
+esac
+CT_MODEL="/models/$rel"
 
 SPEC_MODE=$(jq -r '.spec // empty' "$MODEL_CONF" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
 lower="${TARGET,,}"
-rel="${TARGET#"$MODELS_ROOT"/}"
-CT_MODEL="/models/$rel"
 
 # Base sessions x context per model; GUFO_SESSIONS / GUFO_CONTEXT override.
 # Gufo reserves per-session capacity at admission (see SERVER.md), so the

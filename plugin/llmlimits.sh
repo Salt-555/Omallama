@@ -11,7 +11,11 @@
 # Commands:
 #   llmlimits.sh list            -> JSON: door state + rows (configured and
 #                                   seen clients, hit counts, live/direct
-#                                   activity, auto-filled names)
+#                                   activity, auto-filled names; each row
+#                                   carries configured=true only if the ip
+#                                   has an explicit clients entry — a seen-
+#                                   only row's limit 0 means "inherits the
+#                                   default", not "explicit unlimited")
 #   llmlimits.sh apply '<json>'  -> validate + save state (atomic, with
 #                                   timestamped backup)
 #
@@ -75,7 +79,7 @@ door_conns() {
   # Output: "ip kind count" with kind direct (:6969 past the door) or live
   # (through a door). 6969 = 0x1B39, 8191 = 0x1FFF.
   local host6969=direct
-  grep -qE '^[[:space:]]*listen ' "$HOME/.config/cardmode/llm-door-6969.conf" 2>/dev/null && host6969=live
+  grep -qE '^[[:space:]]*listen ' "$DOOR_CONF" 2>/dev/null && host6969=live
   {
     local c
     for c in $(docker ps --filter publish=6969 --format '{{.Names}}' 2>/dev/null); do
@@ -109,7 +113,7 @@ case "${1:-}" in
     direct=$(echo "$doors" | awk '$2 == "direct" { print $1, $3 }')
     live=$(echo "$doors" | awk '$2 == "live" { print $1, $3 }')
     door=off
-    grep -qE '^[[:space:]]*listen ' "$HOME/.config/cardmode/llm-door-6969.conf" 2>/dev/null && door=on
+    grep -qE '^[[:space:]]*listen ' "$DOOR_CONF" 2>/dev/null && door=on
     # rows = configured ∪ seen ∪ live-direct ∪ live-through-door, merged by
     # IP (later sources only add their own fields; zeros filled after).
     DOC=$(jq -n --slurpfile state "$STATE" --arg hits "$hits" --arg direct "$direct" --arg live "$live" --arg door "$door" '
@@ -117,11 +121,16 @@ case "${1:-}" in
       | ($hits | split("\n") | map(select(length > 0)) | map(split(" ")) | map({ip: .[0], hits: (.[1] | tonumber), last: .[2]})) as $seen
       | ($direct | split("\n") | map(select(length > 0)) | map(split(" ")) | map({ip: .[0], direct: (.[1] | tonumber)})) as $dir
       | ($live | split("\n") | map(select(length > 0)) | map(split(" ")) | map({ip: .[0], live: (.[1] | tonumber)})) as $liv
-      | ([ $state.clients | to_entries[] | {ip: .key} ]
+      | ([ ($state.clients // {}) | to_entries[] | {ip: .key} ]
          + $seen + $dir + $liv)
       | group_by(.ip) | map(reduce .[] as $x ({}; . * $x))
       | map(. + {hits: (.hits // 0), last: (.last // ""), direct: (.direct // 0), live: (.live // 0),
                  limit: ($state.clients[.ip] // 0),
+                 # configured: the ip has an explicit clients entry in the
+                 # state file. A door-seen-only row renders limit 0 too, but
+                 # there 0 means "inherits the default", not "explicit
+                 # unlimited" — the panel needs this flag to tell them apart.
+                 configured: (.ip as $ip | ($state.clients // {}) | has($ip)),
                  name: ((($state.names // {})[.ip] // "") | tostring)})
       | sort_by(-(.hits), -(.direct), -(.live), .ip)
       | { default: ($state.default // 0), door: $door, rows: . }')
@@ -129,7 +138,9 @@ case "${1:-}" in
     # suggestion, operator-set names always win.
     unnamed=$(jq -r '.rows[] | select(.name == "") | .ip' <<<"$DOC")
     if [[ -n "$unnamed" ]]; then
-      auto=$(resolve_names $unnamed | jq -Rn 'reduce inputs as $l ({}; ($l | split(" ")) as $f | if ($f | length) == 2 then . + {($f[0]): $f[1]} else . end)')
+      mapfile -t _unnamed_ips <<<"$unnamed"
+      auto=$(resolve_names "${_unnamed_ips[@]}" | jq -Rn 'reduce inputs as $l ({}; ($l | split(" ")) as $f | if ($f | length) == 2 then . + {($f[0]): $f[1]} else . end)' || true)
+      [[ -n "$auto" ]] || auto='{}'
       DOC=$(jq --argjson auto "$auto" '.rows |= map(if .name == "" then .name = ($auto[.ip] // "") else . end)' <<<"$DOC")
     fi
     echo "$DOC"
@@ -144,9 +155,13 @@ case "${1:-}" in
     bad=$(echo "$blob" | jq -r '
       (if ((.default // 0) | type) == "number" and (.default // 0) == ((.default // 0) | floor) and (.default // 0) >= 0 and (.default // 0) <= 8 then "" else "default must be an integer 0..8" end) as $d
       | [.clients // {} | to_entries[] |
-         if (.key == "127.0.0.1" or .key == "::1") then "loopback is always unlimited"
-         elif (.value | type) != "number" or .value != (.value | floor) or .value < 0 or .value > 8 then "\(.key): limit must be an integer 0..8"
-         else "" end]
+         ( ((.key | test("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$")) and ([(.key / ".")[] | tonumber] | all(. >= 0 and . <= 255)))
+           or ((.key | test("^[0-9A-Fa-f:]+$")) and (.key | contains(":"))) ) as $keyok
+         | ((.value | type) == "number" and .value == (.value | floor) and .value >= 0 and .value <= 8) as $vok
+         | if (.key == "127.0.0.1" or .key == "::1") then "loopback is always unlimited"
+           elif ($keyok and $vok) then ""
+           elif ($keyok | not) then "\(.key): client key must be a plain IPv4/IPv6 address"
+           else "\(.key): limit must be an integer 0..8" end]
          + [.names // {} | to_entries[] |
             if (.value | type) != "string" or (.value | test("^[A-Za-z0-9 _-]{1,24}$") | not) then "\(.key): name must be 1-24 chars of letters, digits, space, _ or -"
             else "" end]

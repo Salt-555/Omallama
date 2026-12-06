@@ -17,7 +17,6 @@ Panel {
   readonly property var s: hostWidget || root
 
   function open() { root.controller.show(); root.loadHistory() }
-  onVisibleChanged: if (visible) root.loadHistory()
   function close() { root.controller.hide() }
   function switchPanel(direction) {
     if (root.bar && typeof root.bar.switchPanelFrom === "function")
@@ -43,7 +42,12 @@ Panel {
   property bool configOpen: false
   property var cfg: ({})                 // parsed modes.json, loaded on open
   property string configNote: ""
+  property bool configNoteIsError: false
   property bool configBusy: false
+  property int _pendingSaves: 0
+  property string _configSaveErr: ""
+  property string _limitsSaveErr: ""
+  property string _limitsSaveWarn: ""
   // flat copies of the knobs we edit, set when cfg loads.
   // Trimmed 2026-10-26 to what Salt uses: idle timer + per-mode presets.
   // The timing/memory knobs (drain cap, dwell, min-free MiBs, ready
@@ -53,12 +57,20 @@ Panel {
   property int cIdle: 30
   property string cLlmPreset: ""
   property string cGenPreset: ""
-  // Per-client lane limits for the LLM proxy door (:8191, fronting :6969).
-  // Rows come from llmlimits.sh list: configured clients plus every IP seen
-  // on the door, with hit counts. Save applies them through llmlimits.sh,
-  // which regenerates the nginx limit map and gracefully reloads the proxy
-  // (in-flight requests finish; no model touched). 0 = unlimited.
+  // Per-client lane limits for LLM traffic entering through the door (nginx
+  // on the box's :6969 addresses). Fairness is enforced by the queueing
+  // gateway (llm-queue.py, :6962), which re-reads the same state file on
+  // every request. Rows come from llmlimits.sh list: configured clients plus
+  // every IP seen on the door, with hit counts. Save writes the state file
+  // through llmlimits.sh and the gateway picks it up on the next request —
+  // no reload of anything (and no model touched). 0 = unlimited.
   property var limitRows: []
+  // Live count of focused row fields. The 2s refresh REPLACES the whole
+  // JS-array model, which destroys and recreates every delegate (Qt6
+  // runtime-proven): any in-flight name edit dies with its delegate. So
+  // the refresh is frozen while a row field holds focus (Timer condition)
+  // instead of trying to merge around a delegate that no longer exists.
+  property int editingFields: 0
   property int cDefaultLimit: 0
   // State of the :6969 door (llm-door.sh): on = external :6969 passes the
   // limits, off = external clients bypass them until it is enabled.
@@ -78,6 +90,13 @@ Panel {
     configShowProc.running = true
   }
   function openConfig() {
+    modelDropdown.close()
+    // Safety reset: focus-out events are not delivered to destroyed
+    // delegates, so never trust a stale count across a (re)open.
+    root.editingFields = 0
+    root.limitRows.forEach(function(r) { r.editing = false })
+    root.configNote = ""
+    root.configNoteIsError = false
     root.loadConfig()
     root.loadLimits()
     root.configOpen = true
@@ -88,16 +107,37 @@ Panel {
   function toggleDoor() {
     if (doorProc.running) return
     configNote = ""
+    configNoteIsError = false
     doorProc.command = ["bash", s.pluginDir + "/llm-door.sh", doorState === "on" ? "disable" : "enable"]
     doorProc.running = true
   }
   function closeConfig() {
     configPresetLlm.close()
     configPresetGen.close()
+    root.editingFields = 0
+    root.limitRows.forEach(function(r) { r.editing = false })
     root.configOpen = false
   }
+  function finishSave() {
+    root._pendingSaves = Math.max(0, root._pendingSaves - 1)
+    if (root._pendingSaves > 0) return
+    root.configBusy = false
+    var errs = []
+    if (root._configSaveErr !== "") errs.push(root._configSaveErr)
+    if (root._limitsSaveErr !== "") errs.push(root._limitsSaveErr)
+    if (errs.length > 0) {
+      root.configNote = errs.join(" · ")
+      root.configNoteIsError = true
+    } else if (root._limitsSaveWarn !== "") {
+      root.configNote = root._limitsSaveWarn
+      root.configNoteIsError = false
+    } else {
+      root.configNote = "saved"
+      root.configNoteIsError = false
+    }
+  }
   function saveConfig() {
-    if (configSaveProc.running) return
+    if (configSaveProc.running || limitsSaveProc.running) return
     // modesctl.sh deep-merges, so keys we no longer surface (ready_timeout,
     // drain/dwell/min-free) keep their current file values.
     var patch = {
@@ -108,18 +148,25 @@ Panel {
       }
     }
     configBusy = true
+    _pendingSaves = 2
     configNote = ""
+    configNoteIsError = false
+    _configSaveErr = ""
+    _limitsSaveErr = ""
+    _limitsSaveWarn = ""
     configSaveProc.command = ["bash", s.pluginDir + "/modesctl.sh", "save", JSON.stringify(patch)]
     configSaveProc.running = true
-    // Limits ride the same Save button: only nonzero rows are written, so an
-    // untouched list never changes a limit.
+    // Limits ride the same Save button. The real rule: configured or edited
+    // rows always write; a fresh (door-seen, never configured) row writes
+    // only when its limit is > 0 — its plain 0 means "inherits the default",
+    // and writing it would pin every seen client to explicit unlimited.
     var limitPatch = {
       default: cDefaultLimit,
       clients: limitRows.reduce(function(acc, r) {
         // Explicit 0 = unlimited for this client (survives a nonzero
         // default); dropping the entry would silently push it into the
         // default tier instead.
-        acc[r.ip] = r.limit
+        if (r.configured || r.edited || r.limit > 0) acc[r.ip] = r.limit
         return acc
       }, {}),
       names: limitRows.reduce(function(acc, r) {
@@ -152,7 +199,7 @@ Panel {
       // freeze the panel cursor: PanelKeyCatcher runs with Keys.BeforeItem and
       // accepts arrows/Escape/Return, so without this the filter would swallow
       // j/k/h/l/x and Escape would close the panel instead of the popup.
-      blocked: modelDropdown.popupOpen || configPresetLlm.popupOpen || configPresetGen.popupOpen
+      blocked: modelDropdown.popupOpen || configPresetLlm.popupOpen || configPresetGen.popupOpen || root.editingFields > 0
       onCloseRequested: { if (root.configOpen) root.closeConfig(); else root.close() }
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
@@ -191,8 +238,8 @@ Panel {
             // ("idle"), so reading it first pinned this to "idle" even when the
             // dot went urgent for loading/offline/draining.
             text: (s.activityLabel || s.phaseWord || "…")
-                  + (s.slotsTotal !== ""
-                     ? " · " + (s.slotsUsed !== "" ? s.slotsUsed : "0") + "/" + s.slotsTotal
+                  + (!!s.slotsTotal
+                     ? " · " + (!!s.slotsUsed ? s.slotsUsed : "0") + "/" + s.slotsTotal
                      : "")
             anchors.verticalCenter: parent.verticalCenter
             color: s.statusColor || root.barForeground
@@ -285,8 +332,8 @@ Panel {
             Text {
               width: Math.max(0, parent.width - backendTag.implicitWidth - parent.spacing)
               elide: Text.ElideRight
-              text: (s.tpsLast !== "" ? "dec " + s.tpsLast : "dec —")
-                    + " · " + (s.tpsEnc !== "" ? "enc " + s.tpsEnc : "enc —")
+              text: (!!s.tpsLast ? "dec " + s.tpsLast : "dec —")
+                    + " · " + (!!s.tpsEnc ? "enc " + s.tpsEnc : "enc —")
                     + " t/s · " + (s.vramText || "VRAM —")
               color: root.barForeground
               opacity: 0.7
@@ -400,23 +447,26 @@ Panel {
           onChanged: function(path) { if (s.switchModel) s.switchModel(path) }
         }
         // ---- note line -------------------------------------------------------
-        // ONE slot, priority-ordered: dead server > control-op failure >
-        // model switch > generic control op > cardmode's voice. The old layout
-        // gave each of these its own conditional text, so the panel height
-        // jumped between states and two could compete for attention.
+        // ONE slot, priority-ordered: dead server > cardmode's live WAIT >
+        // control-op note > model switch > generic control op > cardmode's
+        // last note. The old layout gave each of these its own conditional
+        // text, so the panel height jumped between states and two could
+        // compete for attention.
         Text {
           readonly property bool cardmodeTalking: (s.cardmodeSwitching === "true") || s.modeSwitchRunning
                    || String(s.cardmodePhase || "") !== ""
                    || /blocked|aborted|failed|unloaded|timed out/.test(String(s.cardmodeNote || ""))
           readonly property string note: s.serviceFailed === true
               ? "llama-server died (" + (s.serviceExit || "?") + ") — nothing restarts it, press Start"
+              // cardmode's live WAIT beats everything historical: "waiting:
+              // drain 2 in flight" is what is true right now — a stale
+              // control-op statusNote used to mask the reconciler's phase
+              // forever. Its own last note is history too.
+              : String(s.cardmodePhase || "") !== "" ? s.cardmodePhase
               : !!s.statusNote ? s.statusNote
               : s.modelSwitching
               ? "Reloading " + (s.currentModel ? String(s.currentModel).split("/").pop() : "…")
               : s.controlRunning ? "Working…"
-              // cardmode's live WAIT wins over its last note: "waiting: drain 2
-              // in flight" is what is true right now, the note is history.
-              : String(s.cardmodePhase || "") !== "" ? s.cardmodePhase
               : cardmodeTalking
               ? (s.cardmodeNote || (s.modeSwitchRunning ? "asking cardmode to switch…" : ""))
               : ""
@@ -424,7 +474,10 @@ Panel {
           width: parent.width
           wrapMode: Text.WordWrap
           text: note
-          color: (s.serviceFailed === true || !!s.statusNote)
+          // Urgent only for the branch that actually rendered: a live phase
+          // line on top of a lingering statusNote is a wait, not an error.
+          color: (s.serviceFailed === true
+                  || (!!s.statusNote && String(s.cardmodePhase || "") === ""))
                  ? (s.urgentColor || root.barForeground)
                  : (s.statusColor || root.barForeground)
           font.family: Style.font.family
@@ -464,6 +517,7 @@ Panel {
             foreground: root.barForeground
             opacity: enabled ? 1.0 : 0.35
             enabled: s.serviceActive && s.cardmodeSwitching !== "true"
+                     && !s.controlRunning && !s.modeSwitchRunning
             onClicked: s.serverControl("restart")
           }
           Button {
@@ -473,6 +527,7 @@ Panel {
             foreground: root.barForeground
             opacity: enabled ? 1.0 : 0.35
             enabled: s.serviceActive && s.cardmodeSwitching !== "true"
+                     && !s.controlRunning && !s.modeSwitchRunning
             onClicked: s.serverControl("stop")
           }
         }
@@ -495,7 +550,7 @@ Panel {
             selected: s.smart === "on"
             foreground: root.barForeground
             opacity: enabled ? 1.0 : 0.35
-            enabled: !!s.smartToggle
+            enabled: !!s.smartToggle && !s.smartToggleRunning
             onClicked: s.smartToggle()
           }
 
@@ -599,7 +654,7 @@ Panel {
           to: 1440
           stepSize: 5
           value: root.cIdle
-          onModified: root.cIdle = value
+          onModified: function(v) { root.cIdle = v }
         }
 
         // ---- per-mode model pickers ---------------------------------------
@@ -610,7 +665,7 @@ Panel {
           value: root.cLlmPreset
           options: s.modelOptions || []
           triggerLabel: root.cLlmPreset ? "" : "Select LLM model"
-          onChanged: root.cLlmPreset = value
+          onChanged: function(v) { root.cLlmPreset = v }
         }
         SearchableDropdown {
           id: configPresetGen
@@ -619,13 +674,14 @@ Panel {
           value: root.cGenPreset
           options: s.modelOptions || []
           triggerLabel: root.cGenPreset ? "" : "Select gen model"
-          onChanged: root.cGenPreset = value
+          onChanged: function(v) { root.cGenPreset = v }
         }
 
         // ---- per-client lane limits (LLM door) ------------------------------
         // One row per client seen on the doors (or pinned by hand), each with
-        // a lane cap. 0 = unlimited. Applied on Save: llmlimits.sh
-        // regenerates the nginx limit map and gracefully reloads the proxy.
+        // a lane cap. 0 = unlimited. Applied on Save: llmlimits.sh writes the
+        // state file and the queueing gateway (:6962) re-reads it on every
+        // request — no reload.
         Row {
           width: parent.width
           spacing: Style.space(6)
@@ -645,6 +701,7 @@ Panel {
             leftAlign: true
             selected: root.doorState === "on"
             foreground: root.barForeground
+            enabled: !doorProc.running
             opacity: enabled ? 1.0 : 0.35
             onClicked: root.toggleDoor()
           }
@@ -665,9 +722,9 @@ Panel {
           from: 0
           to: 8
           value: root.cDefaultLimit
-          onModified: {
+          onModified: function(v) {
             root.cDefaultEdited = true
-            root.cDefaultLimit = value
+            root.cDefaultLimit = v
           }
         }
         // Scrollable when the client list outgrows the panel: capped height,
@@ -719,8 +776,21 @@ Panel {
                     maximumLength: 24
                     validator: RegularExpressionValidator { regularExpression: /[A-Za-z0-9 _-]{0,24}/ }
                     onEditingFinished: {
-                      root.limitRows[index].name = text
-                      root.limitRows[index].edited = true
+                      if (index >= 0 && index < root.limitRows.length) {
+                        root.limitRows[index].name = text
+                        root.limitRows[index].edited = true
+                      }
+                    }
+                    // Track focus so the refresh timer can freeze while an
+                    // edit is in flight (rebuilds kill the delegate and its
+                    // uncommitted text). Flag also rides on the ROW OBJECT
+                    // (same path onEditingFinished uses) so the merge keeps
+                    // committed-but-unsaved edits across resamples.
+                    onActiveFocusChanged: {
+                      if (activeFocus) root.editingFields += 1
+                      else root.editingFields = Math.max(0, root.editingFields - 1)
+                      if (index >= 0 && index < root.limitRows.length)
+                        root.limitRows[index].editing = activeFocus
                     }
                   }
                   Item {
@@ -736,9 +806,11 @@ Panel {
                     value: modelData.limit
                     // Edits land on the row object; Save reads them. No binding
                     // notification needed — the list reloads after save anyway.
-                    onModified: {
-                      root.limitRows[index].limit = value
-                      root.limitRows[index].edited = true
+                    onModified: function(v) {
+                      if (index >= 0 && index < root.limitRows.length) {
+                        root.limitRows[index].limit = v
+                        root.limitRows[index].edited = true
+                      }
                     }
                   }
                 }
@@ -792,9 +864,9 @@ Panel {
           width: parent.width
           visible: root.configBusy || !!root.configNote
           wrapMode: Text.WordWrap
-          color: root.configNote && root.configNote.indexOf("saved") === 0
-                 ? (s.statusColor || root.barForeground)
-                 : (s.urgentColor || root.barForeground)
+          color: root.configNoteIsError
+                 ? (s.urgentColor || root.barForeground)
+                 : (s.statusColor || root.barForeground)
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall
           text: root.configBusy ? "Saving…" : root.configNote
@@ -819,6 +891,7 @@ Panel {
             leftAlign: true
             width: (parent.width - parent.spacing) / 2
             foreground: root.barForeground
+            enabled: !root.configBusy
             opacity: enabled ? 1.0 : 0.35
             onClicked: root.saveConfig()
           }
@@ -853,10 +926,15 @@ Panel {
   // Refresh while the panel is open, so a run finishing behind it appears
   // without closing and reopening. 2s: the client rows' live highlight is
   // only honest if it tracks requests as they start and end.
+  // root.opened, NOT root.visible: the hosting Loader (BarWidget) is
+  // visible:false and propagates that to the loaded item forever, so a
+  // visible-based running condition never fired at all.
   Timer {
     interval: 2000
     repeat: true
-    running: root.visible
+    // Frozen while any row field holds focus: a tick would replace the row
+    // model, destroying the focused delegate and its uncommitted text.
+    running: root.opened && root.editingFields === 0
     onTriggered: {
       root.loadHistory()
       // Limits rows too while the config view is open: the live/direct
@@ -874,6 +952,7 @@ Panel {
       var out = String((doorOut.text || "")).trim()
       // enable can legitimately refuse (port still held by a wide-published
       // backend) — its stderr is the instruction, so it wins the note.
+      root.configNoteIsError = (code !== 0)
       root.configNote = code !== 0 ? (err !== "" ? err : "door toggle failed (exit " + code + ")")
                                    : (out !== "" ? out : "door updated")
       root.loadLimits()
@@ -889,18 +968,27 @@ Panel {
         try {
           var o = JSON.parse(String(text || "{}"))
           root.doorState = o.door === "on" ? "on" : "off"
-          // Merge, don't clobber: a row the operator edited but hasn't saved
-          // keeps its values across resamples — the 5s refresh would
+          // Merge, don't clobber: a row the operator edited but hasn't
+          // saved keeps its limit/name across resamples — the refresh would
           // otherwise silently reset an in-progress edit to the saved state.
+          // UNCOMMITTED text is protected elsewhere (the timer freezes while
+          // a field is focused); a row whose delegate is being torn down
+          // cannot be merged around, so never rebuild mid-focus. The flags
+          // live on the row objects (root.limitRows[index]), because that
+          // is the array this merge reads — modelData may be a copy.
           var edited = {}
-          root.limitRows.forEach(function(r) { if (r.edited) edited[r.ip] = r })
+          root.limitRows.forEach(function(r) { if (r.edited || r.editing === true) edited[r.ip] = r })
           root.limitRows = (o.rows || []).map(function(r) {
             var e = edited[r.ip]
-            if (e) { r.limit = e.limit; r.name = e.name; r.edited = true }
+            if (e) {
+              r.limit = e.limit; r.name = e.name; r.edited = e.edited
+              r.editing = e.editing
+            }
             return r
           })
           if (!root.cDefaultEdited) root.cDefaultLimit = root.intOf(o.default, 0)
         } catch (e) {
+          root.configNoteIsError = true
           root.configNote = "could not read client limits"
         }
       }
@@ -916,14 +1004,17 @@ Panel {
       // A real failure must win the note over the plain "saved" the cardmode
       // save may have written; stderr on success (e.g. "proxy down, limits
       // take effect on start") is still worth showing.
-      if (code !== 0 || err !== "") {
-        root.configNote = code !== 0 ? (err !== "" ? err : "limits save failed (exit " + code + ")") : err
+      if (code !== 0) {
+        root._limitsSaveErr = err !== "" ? err : "limits save failed (exit " + code + ")"
       } else {
+        if (err !== "") root._limitsSaveWarn = err
         // State now matches what was on screen: drop the edit guards so the
         // reload reflects reality (and later out-of-band changes show up).
         root.cDefaultEdited = false
-        root.limitRows.forEach(function(r) { r.edited = false })
+        root.limitRows.forEach(function(r) { r.edited = false; r.editing = false })
+        root.editingFields = 0
       }
+      root.finishSave()
       root.loadLimits()
     }
   }
@@ -943,6 +1034,7 @@ Panel {
           root.cLlmPreset = root.presetOf("llm", "")
           root.cGenPreset = root.presetOf("gen", "")
         } catch (e) {
+          root.configNoteIsError = true
           root.configNote = "could not read cardmode config"
         }
       }
@@ -954,16 +1046,15 @@ Panel {
     stderr: StdioCollector { id: configSaveErr; waitForEnd: true }
     stdout: StdioCollector { id: configSaveOut; waitForEnd: true }
     onExited: function(code) {
-      root.configBusy = false
       var out = String((configSaveOut.text || "")).trim()
       if (code === 0) {
-        root.configNote = "saved"
         // reload so the fields reflect the file (and drop any rejected input)
         root.loadConfig()
       } else {
         var err = String((configSaveErr.text || "")).trim()
-        root.configNote = err !== "" ? err : (out !== "" ? out : "save failed (exit " + code + ")")
+        root._configSaveErr = err !== "" ? err : (out !== "" ? out : "save failed (exit " + code + ")")
       }
+      root.finishSave()
     }
   }
 }

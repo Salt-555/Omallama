@@ -47,6 +47,10 @@ if [[ -z "$TARGET" ]]; then
   echo "serve-sglang: model.json names no model and SGLANG_DEFAULT_MODEL is unset" >&2
   exit 1
 fi
+# Lowercased copy for the family matching below: the dispatcher (serve.sh)
+# lowercases every path match, so the repo-id rules here must not be
+# case-sensitive either.
+lc="${TARGET,,}"
 # --- full-context profile (one RTX PRO 6000 Blackwell 96 GB) -----------------
 # The cookbook's low-latency cell (bf16 KV, mamba cache 48, 16 request slots)
 # sized the KV pool at 57,216 tokens against a 262,144-token context, so any
@@ -64,7 +68,7 @@ CGRAPH=$(jq -r '.cuda_graph_max_bs_decode // empty' "$MODEL_CONF" 2>/dev/null ||
 # otherwise keep it on just for the Flash-Next family the flag was added for.
 PLE=$(jq -r 'if .ple_offload_embedding == null then empty else .ple_offload_embedding end' "$MODEL_CONF" 2>/dev/null || echo "")
 if [[ -z "$PLE" ]]; then
-  case "$TARGET" in *Flash-Next*) PLE=true ;; *) PLE=false ;; esac
+  case "$lc" in *flash-next*) PLE=true ;; *) PLE=false ;; esac
 fi
 PLE_FLAGS=()
 [[ "$PLE" == "true" ]] && PLE_FLAGS=(--ple-offload-embedding)
@@ -84,7 +88,7 @@ PLE_FLAGS=()
 # over the inkling-2-mini image risks a stale-file API mismatch, so they are
 # gated to the Flash-Next family too.
 INKLING=false
-case "$TARGET" in *Inkling*|*inkling*|*TML-d24*) INKLING=true ;; esac
+case "$lc" in *inkling*|*tml-d24*) INKLING=true ;; esac
 
 # Container image: per-preset key, like basalt_image. Declared in EVERY sglang
 # preset on purpose — modelctl's merge is set-only, so a preset that omits the
@@ -107,7 +111,6 @@ else
   PAGE_SIZE=64
   QUANT_FLAGS=(--quantization modelopt_fp4 --fp4-gemm-backend flashinfer_cutlass --moe-runner-backend flashinfer_cutlass)
   FAMILY_FLAGS=(--mamba-track-interval 64 --linear-attn-prefill-backend triton --linear-attn-decode-backend flashinfer --mamba-radix-cache-strategy extra_buffer --mamba-ssm-dtype bfloat16)
-  FLASH_FLAGS=(--mm-feature-transport "${MM_TRANSPORT:-cuda_ipc}")
   PARSER_FLAGS=(--reasoning-parser qwen3 --tool-call-parser qwen3_coder)
   MM_FAMILY_FLAGS=()
   # Feature transport. Unset means "cpu": every image feature round-trips
@@ -255,13 +258,33 @@ printf 'backend=sglang\nmodel=%s\nport=%s\nserved=%s\nmax_running_requests=%s\n'
 # for its lifetime while the pinned PLE table also lives in host RAM.
 WATCHDOG_MEM_GIB="${WATCHDOG_MEM_GIB:-3}"
 (
+  # Self-reap: the EXIT trap below can never fire after `exec docker run`
+  # replaces this shell, so the loop ends when its container has come and
+  # gone (previously only systemd's cgroup kill reaped it, which any change
+  # to Restart= would strand as an orphan able to stop containers it doesn't
+  # own). This subshell starts BEFORE the exec and the container exists only
+  # after it, so not-running before the first sighting is just boot/pull
+  # latency: tolerate it for a bounded grace (120 x sleep 5 ~= 10 min cap)
+  # so a boot whose docker run never creates the container cannot strand
+  # this loop. After the first sighting, not-running means the server is
+  # gone -> exit. The MemAvailable check runs on EVERY iteration from the
+  # start, so the box is protected during model load, before first Running.
+  # systemd stop still ends the service; the grace counter only bounds the
+  # never-created case. Caveat: a legitimate FIRST-TIME image pull longer than
+  # the ~10-min grace also exits here, leaving the model running without this
+  # memory guard — pre-pull the tag (docker image inspect ... || docker pull)
+  # when introducing one.
+  seen_running=false
+  boot_iter=0
+  BOOT_GRACE_ITERS=120
   while :; do
-    # Self-reap: the EXIT trap below can never fire after `exec docker run`
-    # replaces this shell, so the loop ends the moment its container is gone
-    # (previously only systemd's cgroup kill reaped it, which any change to
-    # Restart= would strand as an orphan able to stop containers it doesn't
-    # own).
-    [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" == "true" ]] || exit 0
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" == "true" ]]; then
+      seen_running=true
+    elif $seen_running; then
+      exit 0
+    else
+      (( ++boot_iter >= BOOT_GRACE_ITERS )) && exit 0
+    fi
     avail=$(( $(awk '/MemAvailable/{print $2}' /proc/meminfo) / 1048576 ))
     if (( avail < WATCHDOG_MEM_GIB )); then
       echo "WATCHDOG: MemAvailable ${avail} GiB < ${WATCHDOG_MEM_GIB} GiB -- stopping $CONTAINER" >&2
