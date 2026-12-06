@@ -931,10 +931,34 @@ def merge_curve(sweep_points, observed_points):
     out += [dict(o, kind="passive") for o in observed_points]
     return sorted(out, key=lambda p: (p.get("lanes") or 0))
 
-def load_passive(model_name=None):
-    """{source: [request, …]} from the new and the legacy capture dirs. Legacy
-    lines carry no model tag, so they are attributed to the currently-served
-    model and marked — an assumption a reader can dispute."""
+def _row_attribution(rec, file_engine):
+    """The model a capture SAYS served this request, or None if it doesn't say.
+
+    Row-level tag wins; the file's own tag backs it up (a `sample` line names
+    the engine even when a `req` line omits it).
+    """
+    return rec.get("engine") or file_engine
+
+
+def load_passive(model_name=None, include_untagged=False, shape=None):
+    """{source: [request, …]} from the new and the legacy capture dirs.
+
+    Attribution is this function's whole job. A row joins a model's curve only
+    when the capture states which model served it:
+
+      - row or file carries an `engine`, and `model_name` is asked for: the
+        names must match;
+      - nothing carries an `engine`: the row belongs to NO model. It used to be
+        handed to whatever name was asked, which let one untagged November
+        capture fill the curve of every model on this box, including names that
+        were never served here. Pass `include_untagged=True` (what `report
+        --include-untagged` does) to see them, marked `legacy` so a caller can
+        print the caveat beside every row it touches.
+
+    `shape` refuses a further class: rows tagged to the SAME model but a
+    different boot (different ctx or booted slot count) are different
+    measurements and must not average together.
+    """
     out = {}
     for root, legacy in ((STATE_DIR, False), (LEGACY_SESSIONS, True)):
         if not os.path.isdir(root):
@@ -945,7 +969,7 @@ def load_passive(model_name=None):
             if not (fn.startswith("passive-")
                     or (legacy and fn.startswith("watch-"))):
                 continue
-            reqs, file_engine = [], None
+            rows, file_engine = [], None
             with open(os.path.join(root, fn)) as fh:
                 for line in fh:
                     try:
@@ -954,25 +978,59 @@ def load_passive(model_name=None):
                         continue
                     if rec.get("engine"):
                         file_engine = rec["engine"]
-                    if rec.get("kind") != "req":
+                    if rec.get("kind") == "req":
+                        rows.append(rec)
+            reqs = []
+            for rec in rows:
+                who = _row_attribution(rec, file_engine)
+                if who is None:
+                    if model_name and not include_untagged:
                         continue
-                    if legacy:
-                        rec = dict(rec, legacy=True)
-                        if file_engine and model_name and file_engine != model_name:
-                            continue
-                    elif model_name and rec.get("engine") not in (None, model_name):
+                    rec = dict(rec, legacy=True)
+                elif legacy:
+                    rec = dict(rec, legacy=True)
+                    if model_name and who != model_name:
                         continue
-                    # Explicit None test, not `or`: a capture whose clock
-                    # reads 0.0 (relative-time fixtures, a log started at t=0)
-                    # is legitimate, and `rec.get("time") or rec.get("t")`
-                    # silently turns that 0.0 into None.
-                    t = rec.get("time")
-                    if t is None:
-                        t = rec.get("t")
-                    reqs.append({**rec, "start": t})
+                elif model_name and who != model_name:
+                    continue
+                if shape is not None and not _shape_compatible(rec, shape):
+                    continue
+                # Explicit None test, not `or`: a capture whose clock
+                # reads 0.0 (relative-time fixtures, a log started at t=0)
+                # is legitimate, and `rec.get("time") or rec.get("t")`
+                # silently turns that 0.0 into None.
+                t = rec.get("time")
+                if t is None:
+                    t = rec.get("t")
+                reqs.append({**rec, "start": t})
             if reqs:
                 out[fn] = reqs
     return out
+
+
+def count_untagged(reqs_by_file):
+    """Rows whose model attribution had to be guessed — the number worth
+    telling an operator about when a curve comes back smaller than expected."""
+    return sum(1 for reqs in reqs_by_file.values() for r in reqs
+               if r.get("legacy"))
+
+
+def _shape_compatible(rec, shape):
+    """False only when the row states a boot that CONTRADICTS the live one.
+
+    Absence is not a contradiction: captures from before the shape tag existed
+    stay usable, because a name match is still evidence. A differing ctx or
+    booted-slot count is not a name match, it is a different run of the same
+    weights, and its tok/s is a different quantity.
+    """
+    rec_shape = rec.get("shape") or {}
+    if not rec_shape:
+        return True
+    for key in ("max_context", "parallel"):
+        want, got = shape.get(key), rec_shape.get(key)
+        if want is not None and got is not None and int(want) != int(got):
+            return False
+    return True
 
 SVG_W, SVG_H = 900, 420
 
@@ -1113,10 +1171,25 @@ def render_svg(curve, knee_lane=None, title=""):
     parts.append("</svg>")
     return "".join(parts)
 
-def combined_curve(sh, slots=None):
+def combined_curve(sh, slots=None, include_untagged=False, stats=None):
+    """Sweep points from the model's profile, plus passive observations.
+
+    Observations reach here only if they name this model (load_passive). Rows
+    whose model was guessed are dropped unless `include_untagged` is set, which
+    is `report`'s opt-in and never the widget's: `stats["untagged_excluded"]`
+    carries how many were dropped so a caller can say so out loud rather than
+    just printing a smaller table.
+    """
     prof = load_profile(sh, slots=slots)
-    return merge_curve(prof["curve"],
-                       observations_by_file(load_passive(sh.get("name"))))
+    raw = load_passive(sh.get("name"), include_untagged=True, shape=sh)
+    if stats is not None:
+        stats["untagged_excluded"] = (0 if include_untagged
+                                      else count_untagged(raw))
+    if not include_untagged:
+        raw = {name: [r for r in reqs if not r.get("legacy")]
+               for name, reqs in raw.items()}
+        raw = {name: reqs for name, reqs in raw.items() if reqs}
+    return merge_curve(prof["curve"], observations_by_file(raw))
 
 def cmd_report(args):
     sh = shape()
@@ -1125,10 +1198,22 @@ def cmd_report(args):
         return stop
     st = engine_state(args.url, sh["backend"])
     slots = (st or {}).get("total_slots") or sh.get("parallel")
-    merged = combined_curve(sh, slots)
+    stats = {}
+    merged = combined_curve(sh, slots,
+                            include_untagged=getattr(args, "include_untagged",
+                                                     False),
+                            stats=stats)
     if not merged:
-        print(f"no data for {profile_name(sh, slots)} — run `omabench.py sweep` "
-              f"first, or `watch` to collect real traffic")
+        hint = ""
+        if stats.get("untagged_excluded"):
+            # Printing "no data" while rows sat in a file two directories away
+            # would send the reader to the engine. Say what was withheld and
+            # how to see it.
+            hint = (f" ({stats['untagged_excluded']} observation(s) from captures "
+                    f"that name no model are excluded; add --include-untagged to "
+                    f"see them, attributed to whoever asks)")
+        print(f"no data for {profile_name(sh, slots)}{hint} — run "
+              f"`omabench.py sweep` first, or `watch` to collect real traffic")
         return 1
     print(f"{sh['name']}  ·  ctx {sh['max_context']}  ·  booted slots {slots}")
     print(f"{'lanes':>6} {'per-lane':>10} {'cumulative':>11} {'ttft':>7}  kind")
@@ -1223,12 +1308,20 @@ def main(argv=None):
     r.add_argument("--svg", help="output path (default alongside the profile)")
     r.add_argument("--json", action="store_true", help="dump merged points as JSON")
     r.add_argument("--min-ratio", type=float, default=0.5)
+    r.add_argument("--include-untagged", action="store_true",
+                   help="also use observations from captures that name no model. "
+                        "Those rows are attributed to the model being reported on, "
+                        "which is a guess: they are off by default and labelled "
+                        "'untagged legacy capture' when shown.")
     r.set_defaults(fn=cmd_report)
 
     c = sub.add_parser("curve", help="print/refresh the widget's one-line curve")
     c.add_argument("--refresh", action="store_true",
                    help="also rewrite the widget's export file")
     c.add_argument("--min-ratio", type=float, default=0.5)
+    # No --include-untagged here on purpose: the panel's card has no field for
+    # "possibly another model's measurements", so this export only ever carries
+    # rows whose model the capture actually states.
     c.set_defaults(fn=cmd_curve)
 
     args = ap.parse_args(argv)
@@ -1288,9 +1381,18 @@ def cmd_curve(args):
     # combined_curve, not load_profile: the widget's line has to carry the
     # passive source too, or a model that has only ever served real traffic shows
     # an empty chart while `report` prints a populated one.
-    blended = avg_curve(combined_curve(sh, slots))
+    stats = {}
+    blended = avg_curve(combined_curve(sh, slots, stats=stats))
     kn = knee(blended, args.min_ratio)
     print(curve_line(sh.get("name"), blended, kn))
+    if stats.get("untagged_excluded"):
+        # stdout is the widget's line, one field per thing the panel can draw;
+        # the panel has no field for "this may be another model's numbers", so
+        # guessed-attribution rows are dropped upstream and named here instead.
+        print(f"note: {stats['untagged_excluded']} observation(s) from captures "
+              f"that name no model were excluded from this curve. The panel's "
+              f"card cannot print that caveat, so they never ship; "
+              f"`report --include-untagged` shows them.", file=sys.stderr)
     if args.refresh:
         # Two ways to end up with nothing to say, and both used to write an
         # empty line over the widget's existing curve: an engine that will not

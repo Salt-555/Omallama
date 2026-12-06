@@ -1487,3 +1487,134 @@ def test_a_sweep_that_skipped_blames_the_actual_reason(monkeypatch, tmp_path,
     assert "cannot read a port" in err, err
     assert "never went idle" not in err, (
         "the summary invented a cause the gate never reported")
+
+
+# ---- model isolation -------------------------------------------------------
+# One capture on this box (watch-20261114-161222.jsonl, 114 request rows)
+# carries no model tag at all. Before the attribution rule, load_passive handed
+# those rows to EVERY name asked: `load_passive("Some Other Model 70B")` and
+# `load_passive("A Model That Does Not Exist")` both returned all 114. A hover
+# card for model B could therefore be built entirely out of model A's traffic,
+# which is the one thing a per-model table must never do.
+
+
+def _capture(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+
+def _rows(engine, n=5, rate=210.0, shape=None):
+    out = []
+    for i in range(n):
+        r = {"kind": "req", "time": float(i), "duration_s": 10.0,
+             "decode_tok_s": rate, "id": "r%d" % i}
+        if engine is not None:
+            r["engine"] = engine
+        if shape is not None:
+            r["shape"] = shape
+        out.append(r)
+    return out
+
+
+def _row_count(src):
+    return sum(len(v) for v in src.values())
+
+
+def test_untagged_rows_do_not_join_every_model_asked(monkeypatch, tmp_path):
+    _sandbox(monkeypatch, tmp_path)
+    _capture(tmp_path / "sessions" / "watch-nov.jsonl", _rows(None))
+    assert omabench.load_passive("Model A") == {}
+    assert omabench.load_passive("Model B") == {}, (
+        "one untagged capture must not populate every model's curve")
+    for name in ("Model A", "Model B"):
+        src = omabench.load_passive(name, include_untagged=True)
+        assert _row_count(src) == 5, "the opt-in must still be able to see them"
+        assert all(r.get("legacy") for reqs in src.values() for r in reqs), (
+            "opted-in rows have to stay marked as guessed")
+
+
+def test_rows_join_only_the_model_the_capture_names(monkeypatch, tmp_path):
+    _sandbox(monkeypatch, tmp_path)
+    _capture(tmp_path / "profiles" / "passive-a.jsonl", _rows("Model A"))
+    assert _row_count(omabench.load_passive("Model A")) == 5
+    assert omabench.load_passive("Model B") == {}
+    assert omabench.load_passive("Model C") == {}
+
+
+def test_file_level_engine_tag_covers_rows_missing_their_own(monkeypatch, tmp_path):
+    # A `req` line that omits the engine must inherit the file's, not fall into
+    # the untagged bucket and become available to every other model.
+    _sandbox(monkeypatch, tmp_path)
+    _capture(tmp_path / "profiles" / "passive-a.jsonl",
+             [{"kind": "sample", "engine": "Model A", "t": 0.0, "active": 0,
+               "queue": 0, "total_slots": 4}] + _rows(None))
+    assert _row_count(omabench.load_passive("Model A")) == 5
+    assert omabench.load_passive("Model B") == {}
+
+
+def test_a_different_boot_of_the_same_model_does_not_merge(monkeypatch, tmp_path):
+    # Same weights booted at 8 slots instead of 4 is a different measurement of
+    # throughput per lane, so the two must not average into one curve point.
+    _sandbox(monkeypatch, tmp_path)
+    _capture(tmp_path / "profiles" / "passive-a.jsonl",
+             _rows("M", shape={"name": "M", "max_context": 100, "parallel": 8}))
+    live = {"name": "M", "backend": "basalt", "parallel": 4, "max_context": 100}
+    assert omabench.load_passive("M", shape=live) == {}
+    assert _row_count(omabench.load_passive("M", shape=dict(live, parallel=8))) == 5
+    # no boot asked: the name match is still evidence, keep the rows
+    assert _row_count(omabench.load_passive("M")) == 5
+
+
+def _curve_env(monkeypatch, tmp_path, name="M"):
+    _sandbox(monkeypatch, tmp_path)
+    _no_network(monkeypatch)
+    monkeypatch.setattr(omabench, "shape", lambda *a, **k: {
+        "name": name, "backend": "basalt", "parallel": 4, "max_context": 100})
+    monkeypatch.setattr(omabench, "engine_state",
+                        lambda *a, **k: {"total_slots": 4})
+
+
+def test_curve_line_carries_only_rows_that_name_this_model(monkeypatch, tmp_path,
+                                                           capsys):
+    _curve_env(monkeypatch, tmp_path)
+    _capture(tmp_path / "sessions" / "watch-nov.jsonl", _rows(None, rate=999.0))
+    _capture(tmp_path / "profiles" / "passive-m.jsonl", _rows("M", rate=210.0))
+    rc = omabench.main(["curve"])
+    got = capsys.readouterr()
+    assert rc == 0, got.err
+    assert "210" in got.out, got.out
+    assert "999" not in got.out, (
+        "a row whose model was guessed reached the widget's line")
+    assert "|0 5|" in got.out, "five tagged samples, not five plus five: %s" % got.out
+    assert "excluded from this curve" in got.err, got.err
+
+
+def test_curve_refresh_refuses_rather_than_shipping_untagged_rows(monkeypatch,
+                                                                  tmp_path):
+    _curve_env(monkeypatch, tmp_path)
+    curves = tmp_path / "curves"
+    curves.mkdir(parents=True, exist_ok=True)
+    existing = curves / "m.txt"
+    before = "M|1700000000|2|3 0|1 500 500|2 400 800|3 300 900\n"
+    existing.write_text(before)
+    _capture(tmp_path / "sessions" / "watch-nov.jsonl", _rows(None))
+    rc = omabench.main(["curve", "--refresh"])
+    assert rc == 3, "refuse with the old file intact; never blank or overwrite it"
+    assert existing.read_text() == before
+
+
+def test_report_shows_untagged_rows_only_when_asked(monkeypatch, tmp_path,
+                                                    capsys):
+    _curve_env(monkeypatch, tmp_path)
+    _capture(tmp_path / "sessions" / "watch-nov.jsonl", _rows(None))
+    base = dict(url="http://127.0.0.1:9", min_ratio=0.7, json=False,
+                svg=str(tmp_path / "g.svg"))
+    rc = omabench.cmd_report(argparse.Namespace(include_untagged=False, **base))
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "--include-untagged" in out, (
+        "'no data' has to say rows were withheld and how to see them: %s" % out)
+    rc = omabench.cmd_report(argparse.Namespace(include_untagged=True, **base))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "untagged legacy capture" in out, out

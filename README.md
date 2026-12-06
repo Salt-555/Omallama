@@ -67,6 +67,30 @@ with no request identities, so there is nothing to count. Nothing here ever
 restarts or reconfigures the engine, and `sweep` refuses to generate load unless
 the queue door is idle.
 
+### Which measurements reach a model's curve
+
+A passive row joins a model's curve only when the capture says that model served
+it. A row no capture names belongs to no model:
+
+- `curve`, and therefore the widget's card, never uses such rows, and says how
+  many it withheld. The card has one field per thing it can draw and no field for
+  "these may be another model's numbers", so attribution-by-guess cannot be
+  presented there at all.
+- `report --include-untagged` shows them, labelled
+  `untagged legacy capture, attributed to this model`.
+
+The rule exists because `load_passive("A Model That Does Not Exist")` used to
+return all 114 request rows of this box's Nov 14 `watch-session.py` capture,
+which wrote no model tag: any model's table could be assembled entirely out of
+another model's traffic.
+
+Rows tagged to the same model but a different boot (different ctx or booted slot
+count) are kept apart too — same weights, different run, different tok/s per
+lane. Artifacts stay per-model the same way: `curve` writes
+`~/.config/llama-server/curves/<slug>.txt`, which is the file the panel `tail`s,
+and sweep points live in
+`~/.local/state/omallama/profiles/<name>-ctxN-slotsM.json`.
+
 ## The llama.cpp builds
 
 The dispatcher routes each model to a build that actually supports its
