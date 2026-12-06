@@ -156,7 +156,8 @@ def test_knee_reports_the_last_lane_at_the_floor():
              {"kind": "sweep", "lanes": 3, "lane_med": 254.0},
              {"kind": "sweep", "lanes": 4, "lane_med": 196.0}]
     assert omabench.knee(curve, min_ratio=0.5) == 2      # 196 is 37% of solo
-    assert omabench.knee(curve, min_ratio=0.35) == 4
+    assert omabench.knee(curve, min_ratio=0.35) == 3     # lane 4 adds only +2.9% cum (<5% gain)
+    assert omabench.knee(curve, min_ratio=0.35, min_gain=0.0) == 4
     assert omabench.knee([], min_ratio=0.5) is None
     assert omabench.knee([{"kind": "passive", "lanes": 2, "lane_med": 900.0}],
                          min_ratio=0.5) is None

@@ -536,53 +536,52 @@ MIN_OBS_FOR_KNEE = 3
 
 
 def _knee_candidates(curve):
-    """[(lanes, per-lane rate, source)] for every lane carrying enough evidence
-    to pin a recommendation, `source` being "sweep" or "passive". Raw sweep
-    points have no `measured` key and default to True; blended `avg` points say
-    which evidence they rest on, and an observation-only lane must clear
-    MIN_OBS_FOR_KNEE observations before it participates at all."""
+    """[(lanes, per-lane rate, cumulative, source)] for every lane carrying
+    enough evidence to pin a recommendation, `source` being "sweep" or
+    "passive". Raw sweep points have no `measured` key and default to True;
+    blended `avg` points say which evidence they rest on, and an
+    observation-only lane must clear MIN_OBS_FOR_KNEE observations before it
+    participates at all."""
     out = []
     for c in curve:
         if c.get("kind") not in ("sweep", "avg"):
             continue
         if not c.get("valid", True) or not c.get("lane_med") or not c.get("lanes"):
             continue
+        lanes = int(c["lanes"])
+        rate = float(c["lane_med"])
+        cum = float(c.get("cumulative") or (rate * lanes))
         if c.get("measured", True):
-            out.append((int(c["lanes"]), c["lane_med"], "sweep"))
+            out.append((lanes, rate, cum, "sweep"))
             continue
-        # Only observations whose model attribution is real count toward the
-        # floor. avg_curve carries n_obs_legacy, the observational weight resting
-        # on a capture that named no model and was attributed to whatever was
-        # resident when someone read it. Admitting passive was Salt's call; a
-        # guess about WHICH MODEL the traffic belongs to was never on the table,
-        # so a lane attested purely by untagged rows stays out.
         attested = int(c.get("n_obs") or 0) - int(c.get("n_obs_legacy") or 0)
         if attested >= MIN_OBS_FOR_KNEE:
-            out.append((int(c["lanes"]), c["lane_med"], "passive"))
-    return out
+            out.append((lanes, rate, cum, "passive"))
+    return sorted(out, key=lambda x: x[0])
 
 
-def knee(curve, min_ratio=0.5, with_source=False):
-    """Largest lane count whose per-lane speed is at or above `min_ratio` of the
-    solo lane — where adding a lane stops paying for itself in per-token
-    latency. Accepts a raw curve or an avg_curve blend; filtering on
-    kind == "sweep" alone would return None for every blended input. Both
-    evidence sources participate, see MIN_OBS_FOR_KNEE: a sweep-quality lane, or
-    a passive lane backed by enough independent observations. Advisory only, and
-    derived only from lanes with a solo reference — with no eligible lane 1 there
-    is nothing to measure a ratio against and this returns None rather than
-    guessing. `with_source=True` returns (lane, "sweep"|"passive") so a caller can
-    say what kind of evidence the advice rests on; the bare number stays the
-    default because most call sites want only that."""
+def knee(curve, min_ratio=0.25, with_source=False, min_gain=0.05, min_tok_s=30.0):
+    """Server sweet-spot lane count: largest lane count that BOTH adds meaningful
+    aggregate throughput (>= `min_gain`, default 5% over the previous best) AND
+    keeps per-lane speed above a usability floor (`max(min_tok_s, solo*min_ratio)`
+    for fast models, or `solo*max(min_ratio, 0.5)` when solo < 60 tok/s).
+    Advisory only, and requires a valid lane-1 reference."""
     cand = _knee_candidates(curve)
-    solo = next((r for lanes, r, _ in cand if lanes == 1), None)
-    if not solo:
+    solo_row = next((row for row in cand if row[0] == 1), None)
+    if not solo_row:
         return (None, None) if with_source else None
-    best, src = None, None
-    for lanes, rate, source in cand:
-        if rate >= solo * min_ratio and (best is None or lanes > best):
-            best, src = lanes, source
-    return (best, src) if with_source else best
+    _, solo, best_cum, best_src = solo_row
+    best = 1
+    floor = (max(min_tok_s, solo * min_ratio) if solo >= 60.0
+             else solo * max(min_ratio, 0.5))
+    for lanes, rate, cum, source in cand:
+        if lanes <= 1:
+            continue
+        if rate < floor:
+            continue
+        if best_cum > 0 and (cum - best_cum) / best_cum >= min_gain:
+            best, best_cum, best_src = lanes, cum, source
+    return (best, best_src) if with_source else best
 
 def _refuse_unsupported(sh, what):
     """One gate for all four subcommands. report and curve read the engine too,
@@ -1695,7 +1694,7 @@ def main(argv=None):
     s.add_argument("--temperature", type=float, default=0.7)
     s.add_argument("--timeout", type=float, default=900)
     s.add_argument("--wait", type=float, default=120, help="seconds to wait for idle")
-    s.add_argument("--min-ratio", type=float, default=0.5)
+    s.add_argument("--min-ratio", type=float, default=0.25)
     s.add_argument("--no-metrics", action="store_true")
     s.set_defaults(fn=cmd_sweep)
 
@@ -1708,7 +1707,7 @@ def main(argv=None):
     r = sub.add_parser("report", help="merged curve table + SVG")
     r.add_argument("--svg", help="output path (default alongside the profile)")
     r.add_argument("--json", action="store_true", help="dump merged points as JSON")
-    r.add_argument("--min-ratio", type=float, default=0.5)
+    r.add_argument("--min-ratio", type=float, default=0.25)
     r.add_argument("--current-shape", action="store_true",
                    help="restrict observations to the boot shape now running, "
                         "instead of pooling every boot this model has been "
@@ -1726,7 +1725,7 @@ def main(argv=None):
     c = sub.add_parser("curve", help="print/refresh the widget's one-line curve")
     c.add_argument("--refresh", action="store_true",
                    help="also rewrite the widget's export file")
-    c.add_argument("--min-ratio", type=float, default=0.5)
+    c.add_argument("--min-ratio", type=float, default=0.25)
     c.add_argument("--current-shape", action="store_true",
                    help="export only the current boot's curve. Off by default: "
                         "the card's axis is supposed to show every lane this "
