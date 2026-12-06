@@ -71,6 +71,12 @@ Panel {
     if (slug === "") {
       root.speedCurve = ({present: false, name: "", knee: 0,
                           nSweep: 0, nObs: 0, pts: []})
+      // Clear the identity as well as the payload. curveSlugNow is what the
+      // tail compares startedSlug against, so leaving the previous model's slug
+      // here lets a tail started for it pass the guard and paint this model's
+      // slot — the exact thing the guard was added to stop. A nameless resident
+      // model starts no tail of its own, so an empty slugArg is inert.
+      curveSlugNow = ""
       return
     }
     curveSlugNow = slug
@@ -498,7 +504,7 @@ Panel {
           placeholderText: "Type to filter…"
           onChanged: function(path) { if (s.switchModel) s.switchModel(path) }
           // Emitted by the widget's own trigger hover (the HoverHandler inside
-          // `BorderSurface { id: trigger }`, Ui/SearchableDropdown.qml:123-127;
+          // `BorderSurface { id: trigger }`, Ui/SearchableDropdown.qml:126-129;
           // the signal itself is declared at :56),
           // so it fires whether or not the popup ever opens. Sample on entry only:
           // the 2 s timer keeps it fresh while the pointer parks there.
@@ -524,7 +530,7 @@ Panel {
 
           // Visible while the pointer is on the Model row, which is the house
           // pattern: Ui/PanelToolTip.qml:6-11 documents binding `visible` to
-          // the hover state, and Ui/Button.qml:151 does exactly that. The card
+          // the hover state, and Ui/Button.qml:152 does exactly that. The card
           // cannot hold itself open under the pointer — ToolTip exposes no
           // hover state of its own (QQuickToolTip declares only delay, text and
           // timeout, over a QQuickPopup that declares nothing hover-related in
@@ -537,6 +543,14 @@ Panel {
           delay: 300
           timeout: 0
           padding: Style.spacing.controlPaddingX
+          // Every installed ToolTip style (Basic/Fusion/Material/Imagine/
+          // Universal) sets CloseOnEscape | CloseOnPressOutsideParent, which
+          // lets a press elsewhere in the panel hide this card while the pointer
+          // is still on the Model row — and onHovered writes only on the edges,
+          // so nothing re-shows it until the pointer leaves and returns. The
+          // hover binding owns this card's lifetime entirely; the auto-close
+          // policies can only subtract behaviour here. 0 == Popup.NoAutoClose.
+          closePolicy: 0
           visible: root.curvePreviewWanted
 
           property int chartW: Style.space(230)
