@@ -883,6 +883,7 @@ Panel {
             // in /usr/share/omarchy/shell.
             implicitWidth: speedCurveTip.chartW
             implicitHeight: speedCurveChart.plotH + speedCurveChart.axisRowH
+                            + speedCurveChart.legendRowH
 
             // The lane axis is the model's SAMPLED history, not this boot's slot
             // count. Salt, 2026-12-06: "the charts that pop up that we built
@@ -924,6 +925,8 @@ Panel {
             readonly property real laneStep: (width - 2 * plotInset) / (lanesMax - 1)
             // Room reserved under the plot for the lane axis labels only.
             readonly property int axisRowH: Style.space(14)
+            // A compact key for the two series marks.
+            readonly property int legendRowH: Style.space(18)
             // The knee marker's colour is a literal, on purpose. Every colour
             // ROLE in the active theme is achromatic — colors.toml sets
             // accent #8d8d8d, yellow #cecece (which IS Commons.Color.warning,
@@ -1129,8 +1132,7 @@ Panel {
             // one is centred on the same expression its dot uses (minus the dot's
             // width instead of the marker's), because putting these in a Row
             // would space them 1,2,3 pixels apart rather than at their lanes.
-            // The boot-provenance bracket and the dot/ring legend that used to
-            // sit below this row have been removed for a clean chart.
+            // Below that sits the compact two-mark key.
             Repeater {
               model: speedCurveChart.lanesMax
               delegate: Text {
@@ -1145,6 +1147,74 @@ Panel {
                               + speedCurveChart.laneStep * (lane - 1)
                               - implicitWidth / 2)
                 y: curvePlot.y + curvePlot.height + 2
+              }
+            }
+
+            // ---- compact series key ---------------------------------------
+            // One line, centred, only when there is a curve to explain.
+            Row {
+              id: curveKey
+              y: curvePlot.height + speedCurveChart.axisRowH + 2
+              x: (parent.width - implicitWidth) / 2
+              spacing: Style.space(4)
+              visible: root.speedCurve.present
+
+              // filled dot = per-lane
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: 6; height: 6; radius: 3
+                color: root.barForeground
+                opacity: 0.95
+              }
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: "per lane"
+                color: root.barForeground
+                opacity: 0.6
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+
+              Item { width: Style.space(6); height: 1 }
+
+              // hollow ring = cumulative
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: 9; height: 9; radius: 4.5
+                color: "transparent"
+                border.width: 1
+                border.color: root.barForeground
+                opacity: 0.55
+              }
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: "cumulative"
+                color: root.barForeground
+                opacity: 0.6
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+
+              Item { width: Style.space(6); height: 1 }
+
+              // knee ring (only when a knee exists)
+              Rectangle {
+                visible: root.speedCurve.knee > 0
+                anchors.verticalCenter: parent.verticalCenter
+                width: 11; height: 11; radius: 5.5
+                color: "transparent"
+                border.width: 2
+                border.color: speedCurveChart.kneeColor
+                opacity: 0.95
+              }
+              Text {
+                visible: root.speedCurve.knee > 0
+                anchors.verticalCenter: parent.verticalCenter
+                text: "knee"
+                color: root.barForeground
+                opacity: 0.6
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
               }
             }
           }
