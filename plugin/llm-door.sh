@@ -18,13 +18,46 @@
 # disable   empty the include and HUP — external :6969 goes quiet (clients
 #           get connection-refused until enabled again).
 # status    report door state and the addresses it would use.
+# render    (ExecStartPre, unattended) refresh the listen set from the live
+#           interfaces. Grows the set, never shrinks it. An address that is
+#           published but not up yet is waited for (LLM_DOOR_RENDER_WAIT_S,
+#           default 30s) and then LEFT in the file, so nginx fails the bind
+#           loudly and systemd retries, instead of the door quietly losing a
+#           listener. Deliberately shrinking the set is an operator act: run
+#           enable.
 set -euo pipefail
 
-CONF_DIR="$HOME/.config/cardmode"
+# Overridable for tests only; the defaults are the real paths. The nginx we
+# HUP is found through PIDFILE under PREFIX, so a test that points both at a
+# temp dir cannot reach the running proxy.
+CONF_DIR="${CARDMODE_CONF_DIR:-$HOME/.config/cardmode}"
 DOOR="$CONF_DIR/llm-door-6969.conf"
 NGINX_CONF="$CONF_DIR/nginx.conf"
-PREFIX="$HOME/.local/state/cardmode"
+PREFIX="${CARDMODE_STATE_DIR:-$HOME/.local/state/cardmode}"
 PIDFILE="$PREFIX/run/nginx.pid"
+
+# How long `render` waits for the box's addresses to appear. Both DHCP and
+# tailscaled come up after the user manager starts on a cold boot. Bounded on
+# purpose: render runs as ExecStartPre, and a hung unit is worse than a slow one.
+RENDER_WAIT_S="${LLM_DOOR_RENDER_WAIT_S:-30}"
+
+# How long a published-but-invisible address stays in the door before render
+# accepts that it is really gone. A boot race is seconds; an address that has
+# genuinely moved (the LAN lease changed) must not hold the whole proxy down
+# forever. Measured on the wall clock in a state file, so systemd's restart
+# storm is one wait rather than many. Note the cost while waiting: nginx aborts
+# on ANY unbindable listen, so the whole door is down during a wait, not just
+# the missing address. That is why this is a grace and not infinite.
+MISSING_GRACE_S="${LLM_DOOR_MISSING_GRACE_S:-600}"
+MISSING_STATE="$PREFIX/llm-door-missing"
+
+# Sanitized: this script's contract is that it never fails the unit, and an
+# absurd or non-numeric value from the environment would otherwise reach an
+# arithmetic context and abort it.
+[[ "$RENDER_WAIT_S" =~ ^[0-9]+$ ]] || RENDER_WAIT_S=30
+[[ "$MISSING_GRACE_S" =~ ^[0-9]+$ ]] || MISSING_GRACE_S=600
+if (( RENDER_WAIT_S > 600 )); then RENDER_WAIT_S=600; fi
+if (( MISSING_GRACE_S > 86400 )); then MISSING_GRACE_S=86400; fi
 
 EMPTY_NOTE="# EMPTY on purpose: the :6969 door is DISABLED. llm-door.sh enable writes the
 # server block here (listening on the box's external addresses at :6969) and
@@ -136,11 +169,70 @@ case "${1:-}" in
     if ! grep -qE '^[[:space:]]*listen ' "$DOOR" 2>/dev/null; then
       exit 0  # door disabled; nothing to render
     fi
+    # What the door is published on right now. Automatic render may GROW this
+    # set or leave it alone. It must never amputate a listener: on 2026-12-05
+    # this ran 3s before DHCP handed out the LAN address, shrank the set to the
+    # Tailscale IP alone, and every LAN client was locked out for 10h with
+    # nothing on our side logging a byte (no listener meant no request to log).
+    published=$(grep -oE '^[[:space:]]*listen [0-9.]+' "$DOOR" 2>/dev/null \
+                  | awk '{print $2}' | sort -u || true)
     ips=$(discover_ips 2>/dev/null || true)
+    # Late interfaces are the normal case at boot, so wait for the published
+    # set to come back rather than deciding off the first partial view.
+    for (( _w = 0; _w < RENDER_WAIT_S; _w++ )); do
+      if [[ -n "$ips" ]] \
+         && [[ -z "$(comm -23 <(printf '%s\n' "$published") <(printf '%s\n' "$ips" | sort -u))" ]]; then
+        break
+      fi
+      sleep 1
+      ips=$(discover_ips 2>/dev/null || true)
+    done
     [[ -n "$ips" ]] || { echo "llm-door render: no addresses found; leaving door file untouched" >&2; exit 0; }
-    if grep -qE '^[[:space:]]*listen ' "$DOOR" 2>/dev/null \
-       && [[ "$(grep -oE 'listen [0-9.]+' "$DOOR" | awk '{print $2}' | sort | tr '\n' ' ')" \
-          == "$(echo "$ips" | sort | tr '\n' ' ')" ]]; then
+    missing=$(comm -23 <(printf '%s\n' "$published") <(printf '%s\n' "$ips" | sort -u) || true)
+    if [[ -n "$missing" ]]; then
+      # Each missing address carries the time we FIRST failed to see it, so a
+      # Restart=always storm (render every couple of seconds) is one wait on the
+      # wall clock rather than a hundred. An address that reappears drops out of
+      # this list, so its next absence starts a fresh grace.
+      now=$(date +%s)
+      prev=""
+      if [[ -f "$MISSING_STATE" ]]; then
+        prev=$(cat "$MISSING_STATE" 2>/dev/null || true)
+      fi
+      strikes=""
+      waiting=""
+      retiring=""
+      for _ip in $missing; do
+        _seen=$(printf '%s\n' "$prev" | awk -v ip="$_ip" '$1 == ip { print $2; exit }')
+        [[ -n "$_seen" ]] || _seen=$now
+        strikes+="$_ip $_seen"$'\n'
+        if (( now - _seen >= MISSING_GRACE_S )); then
+          retiring+=" $_ip"
+        else
+          waiting+=" $_ip"
+        fi
+      done
+      mkdir -p "$(dirname "$MISSING_STATE")" 2>/dev/null || true
+      printf '%s' "$strikes" > "$MISSING_STATE.tmp.$$" 2>/dev/null \
+        && mv "$MISSING_STATE.tmp.$$" "$MISSING_STATE" 2>/dev/null || true
+      if [[ -n "$waiting" ]]; then
+        # Keeping the address means nginx emerg-fails ("Cannot assign requested
+        # address") and Restart=always retries until the interface arrives: loud,
+        # and it self-heals. Shrinking here is the silent, permanent failure that
+        # cost the LAN 10h on 2026-12-05.
+        echo "llm-door render: keeping listen set; still missing after ${RENDER_WAIT_S}s:$(echo $waiting) (retire past ${MISSING_GRACE_S}s absent)" >&2
+        exit 0
+      fi
+      # Absent past the grace. Refusing forever would be its own outage: if the
+      # address really has moved (a DHCP lease change), nginx could never bind
+      # and BOTH doors would stay down. Retire it, loudly, and serve what the box
+      # actually has.
+      echo "llm-door render:$(echo $retiring) absent past ${MISSING_GRACE_S}s; retiring from the listen set" >&2
+    elif [[ -s "$MISSING_STATE" ]]; then
+      : > "$MISSING_STATE" 2>/dev/null || true  # everything visible again
+    fi
+    if [[ "$(printf '%s\n' "$published" | tr '\n' ' ')" \
+          == "$(printf '%s\n' "$ips" | sort -u | tr '\n' ' ')" ]]; then
       exit 0  # unchanged; don't touch the file (no pointless HUP bait)
     fi
     write_door "$ips" 2>/dev/null || true

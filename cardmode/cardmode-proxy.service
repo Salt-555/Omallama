@@ -9,9 +9,15 @@ Wants=cardmode.service
 [Service]
 ExecStartPre=/usr/bin/mkdir -p %h/.local/state/cardmode/run %h/.local/state/cardmode/logs
 # Re-derive the LLM door's listen lines from the live interfaces BEFORE nginx
-# binds: a DHCP address change must not brick the proxy on its next start.
-# Best-effort by contract (never fails the unit); no-op while the door is off
-# and when the address set is unchanged.
+# binds, so an address the box gains gets a listener with no operator involved.
+# Grow-only. An address that is published but not up yet is waited for and then
+# LEFT in the file, so nginx emerg-fails on the bind and Restart=always retries
+# until it appears: that is the loud, self-healing failure. Amputating it
+# instead is what locked every LAN client out for 10h on 2026-12-05 (render ran
+# 3s before DHCP; see tools/tests/test_llm_door.py). Dropping an address for
+# real is an operator act: run llm-door.sh enable.
+# Best-effort by contract (never fails the unit), but it may block here for up
+# to LLM_DOOR_RENDER_WAIT_S (default 30s) while a published address is missing.
 ExecStartPre=%h/.config/omarchy/plugins/salt.llama-server/llm-door.sh render
 ExecStart=/usr/sbin/nginx -p %h/.local/state/cardmode -c %h/.config/cardmode/nginx.conf -g "daemon off;"
 ExecReload=/bin/kill -s HUP $MAINPID
